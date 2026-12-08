@@ -150,10 +150,17 @@ namespace casioemu {
 		{&CPU::OP_BITMOD     ,                         0, 0xA001, {{0, 0x000F,  8}, {0, 0x0007,  4}}},
 		{&CPU::OP_BITMOD     ,        H_TI              , 0xA081, {{0,      0,  0}, {0, 0x0007,  4}}},
 		// * PSW Access Instructions
+		// Fixed aliases documented in the nX-U16 manual (or psw,#08 = EI, ...).
 		{&CPU::OP_PSW_OR     ,                         0, 0xED08, {{0,      0,  0}, {0,      0,  0}}},
 		{&CPU::OP_PSW_AND    ,                         0, 0xEBF7, {{0,      0,  0}, {0,      0,  0}}},
 		{&CPU::OP_PSW_OR     ,                         0, 0xED80, {{0,      0,  0}, {0,      0,  0}}},
 		{&CPU::OP_PSW_AND    ,                         0, 0xEB7F, {{0,      0,  0}, {0,      0,  0}}},
+		// Generic immediate forms from FEUL-U16-100-INST-03 / 说明.pdf p.1:
+		//   or psw,#imm8 = EDii, and psw,#imm8 = EBii.  The handlers already OR/AND
+		//   impl_opcode&0xFF into PSW.  SetupOpcodeDispatch is first-match-wins, so
+		//   these broad entries come after the fixed aliases above.
+		{&CPU::OP_PSW_OR     ,                         0, 0xED00, {{0,      0,  0}, {0, 0x00FF,  0}}},
+		{&CPU::OP_PSW_AND    ,                         0, 0xEB00, {{0,      0,  0}, {0, 0x00FF,  0}}},
 		{&CPU::OP_CPLC       ,                         0, 0xFECF, {{0,      0,  0}, {0,      0,  0}}},
 		// * Conditional Relative Branch Instructions
 		{&CPU::OP_BC         ,                         0, 0xC000, {{0, 0x00FF,  0}, {0,      0,  0}}},

@@ -1,0 +1,91 @@
+// hardware_880/01_grayscale_phase.cwiz — target `cwii` (fx-880BTG, ML620Q909).
+//
+// Clean-room note: the hardware remarks below were informed only by the
+// register definitions in CasioDocs (DCL/ML620909.DCL; its stream/ example
+// notes that multi-level grayscale is driven from the timer interrupt). No
+// source, data, ROM or assembly from U16Projects (license: null) is copied or
+// adapted here. Everything executable uses only the documented Wiz/CWiz API.
+//
+// What the 880 hardware does (CasioDocs names, ML620909):
+//   * GSEN = DSPCON0.6 enables grayscale on the two-bitplane panel.
+//   * GSSLA = DSPBUF.2, with DSPBUF = 0xF037, selects the grayscale slice /
+//     active plane; DSPBUF.0 (DSPSLA) is documented as non-functional.
+//   * GSPAT0 = DSPCON2.2 and GSPAT1 = DSPCON2.3 select the grayscale phase
+//     tiling pattern, i.e. which part of the frame each plane contributes.
+//   * The two planes are driven with a 1/3 + 2/3 duty scheme and the phase
+//     pattern is rotated over time (via the timer interrupt) so that the eye
+//     integrates the two bitplanes into intermediate grey levels.
+//   * DSPEN = LCDPCON.0 is the display enable.
+//
+// Does the documented API expose a second plane? No. Every drawing primitive
+// writes only to the single SB2 shadow buffer, and render() copies that same
+// SB2 into both planes (it writes 0 then 4 to 0xF037 itself). renderStatus()
+// does the same for the 23-byte status region. There is no per-plane drawing,
+// no GSEN/GSPAT control and no plane-swap interrupt in the API. Poking 0xF037
+// here would only be overwritten by the next render(), so it is not attempted.
+//
+// Best available approximation: keep two logical layers in software, compose
+// them into SB2 with a 2x2 ordered-dither threshold tile, and rotate the tile
+// phase each frame (a software analogue of GSPAT0/1 phase tiling). The 580/880
+// panel then shows a stable four-step grey ramp plus a moving block, using
+// only documented calls. True hardware grayscale needs the SFR/ISR sequence
+// above, which is deliberately out of scope for this example.
+//
+// Build: build/wizc examples/hardware_880/01_grayscale_phase.cwiz --target 880
+#for 880
+
+[[rom8]] char bayer[4] = {0, 2, 3, 1};  // 2x2 threshold tile: (x&1) + 2*(y&1)
+
+void grey_patch(int x0, int y0, int w, int h, int level, int phase) {
+    int x;
+    int y;
+    int threshold;
+    for (y = y0; y < y0 + h; y = y + 1) {
+        for (x = x0; x < x0 + w; x = x + 1) {
+            threshold = (bayer[(x & 1) + 2 * (y & 1)] + phase) & 3;
+            pixel(x, y, level > threshold);
+        }
+    }
+}
+
+void main() {
+    int frame = 0;
+    int phase = 0;
+    int block_x = 120;
+
+    while (1) {
+        clear();
+        text(4, 3, "880 two-plane / phase");
+        print(4, 14, "phase ", phase, " key ", key());
+        rect(0, 0, 192, 64, 1);
+
+        // Logical plane 0: four-step grey ramp (levels 0..3).
+        grey_patch(8, 26, 96, 7, 0, phase);
+        grey_patch(8, 33, 96, 7, 1, phase);
+        grey_patch(8, 40, 96, 7, 2, phase);
+        grey_patch(8, 47, 96, 7, 3, phase);
+
+        // Logical plane 1: moving block, composited over the ramp area.
+        grey_patch(block_x, 34, 16, 16, 3, (phase + 1) & 3);
+        rect(block_x - 1, 33, 18, 18, 1);
+
+        if ((frame & 3) == 0) { setStatus(SHIFT, HIGH); }
+        else { setStatus(SHIFT, LOW); }
+        render();
+        renderStatus();
+
+        if (key_hit(K_LEFT)) { block_x = block_x - 4; }
+        if (key_hit(K_RIGHT)) { block_x = block_x + 4; }
+        if (key_hit(K_UP)) { phase = (phase + 1) & 3; }
+        if (key_hit(K_DOWN)) { phase = (phase + 3) & 3; }
+        if (block_x < 108) { block_x = 108; }
+        if (block_x > 168) { block_x = 168; }
+        if (key_hit(K_AC)) { break; }
+
+        frame = frame + 1;
+        delay_ms(100);
+    }
+
+    setStatus(SHIFT, LOW);
+    renderStatus();
+}
