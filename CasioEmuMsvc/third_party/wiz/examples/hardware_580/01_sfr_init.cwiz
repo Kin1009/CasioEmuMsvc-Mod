@@ -1,0 +1,68 @@
+// hardware_580/01_sfr_init.cwiz — target `cw` (fx-580VN X, ML620906).
+//
+// Clean-room note: the hardware remarks below were informed only by the
+// register definitions in CasioDocs (DCL/ML620906.DCL). No source, data, ROM
+// or assembly from U16Projects (license: null) is copied or adapted here.
+// Everything executable uses only the documented Wiz/CWiz API.
+//
+// SFR init is owned by the boot template and the hand-written runtime; this
+// program never pokes control registers itself. The relevant documented facts:
+//   * LCDPCON = 0xF03D: DSPEN (bit 0) enables the display, DRW0/DRW1 (bits 1-2)
+//     set display-register read wait cycles, LCDPM (bit 3) is undocumented.
+//     DSPBUF = 0xF037 is the plane/buffer select used by the two-plane 880;
+//     the 580 is single-plane and its runtime never touches that SFR.
+//   * KIMOD = 0xF042: KI0MD..KI7MD select the eight KI input pin modes.
+//     KOD0/KOD1 = 0xF046/0xF047: KO0..KO9 and KOC1 drive the key matrix.
+//     key(), key_down() and key_hit() scan that matrix on our behalf, with
+//     the key_hit edge bitmap held at 0xE808..0xE80F.
+//   * Timer0: TM0D = 0xF020, TM0C = 0xF022, TM0CON = 0xF024 (T0DIV0..2,
+//     T0CS, T0RUN); its interrupt vector is TM0INT = 0x12. The runtime starts
+//     Timer0 on the first ticks() call (8 counts per millisecond) and
+//     delay_ms() reads the same counter.
+// The 580 has 192 x 63 visible pixels and one bitplane. SB2 (shadow) is at
+// 0xDDD3 and SB1 (LCD) at 0xF800; VRAM row 0 is hidden, so user y = 0 maps to
+// row 1. render() is the only call that flushes SB2 -> SB1, while
+// renderStatus() flushes just the 23-byte status-icon region.
+//
+// Build: build/wizc examples/hardware_580/01_sfr_init.cwiz --target 580
+#for 580
+
+void main() {
+    int cursor = 8;
+    int frame = 0;
+
+    clear();
+    text(4, 4, "580 / ML620906 init");
+    render();
+
+    while (1) {
+        clear();
+        text(4, 4, "580 / ML620906 init");
+        print(4, 16, "key ", key(), " ticks ", ticks());
+
+        // Simple drawn shape; the runtime has already set up the LCD SFRs.
+        rect(4, 30, 184, 22, 1);
+        circle(18, 41, 8, 1);
+        line(32, 41, 62, 41, 1);
+        fillrect(70, 37, 8, 8, frame & 1);
+        pixel(100 + cursor, 41, 1);
+
+        if ((frame & 3) == 0) { setStatus(SHIFT, HIGH); }
+        else { setStatus(SHIFT, LOW); }
+        render();
+        renderStatus();
+
+        // Key matrix is read through the documented API, never by poking KI/KO.
+        if (key_hit(K_LEFT)) { cursor = cursor - 4; }
+        if (key_hit(K_RIGHT)) { cursor = cursor + 4; }
+        if (cursor < 0) { cursor = 0; }
+        if (cursor > 80) { cursor = 80; }
+        if (key_hit(K_AC)) { break; }
+
+        frame = frame + 1;
+        delay_ms(80);
+    }
+
+    setStatus(SHIFT, LOW);
+    renderStatus();
+}
