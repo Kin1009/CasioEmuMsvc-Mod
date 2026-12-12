@@ -6,12 +6,14 @@
 #include "Localization.h"
 #include "MemBreakPoint.hpp"
 #include "Models.h"
+#include "RscEditor.h"
 #include "ToolUi.hpp"
 #include "Ui.hpp"
 #include "hex.hpp"
 #include "ePSCpu.h"
 #include "Chipset/T4xCore.hpp"
 #include <algorithm>
+#include <cstring>
 
 namespace {
 	constexpr uint32_t kEpsFlashBaseWord = 0x18000;
@@ -349,6 +351,23 @@ std::vector<UIWindow*> GetEditors() {
 			return address >= base && address < base + casioemu::GetRamEditorSize(hardware);
 		};
 		windows.push_back(all_editor);
+	}
+
+	// Editor registration. `GetEditors()` is the shell's shared list of editor
+	// windows: Ui.cpp uses it for the initial tool strip and Shell.cpp calls it
+	// again when rebuilding tools. The global `windows` guard keeps the source
+	// editor a singleton across those two calls instead of duplicating its tab.
+	// RSC needs a ClassWiz machine (CW / CWII, including CY-23D / 991CNX).
+	if (m_emu &&
+		(m_emu->hardware_id == casioemu::HW_CLASSWIZ ||
+		 m_emu->hardware_id == casioemu::HW_CLASSWIZ_II)) {
+		const bool already_registered = std::any_of(::windows.begin(), ::windows.end(),
+			[](const UIWindow* window) {
+				return window && window->name &&
+					std::strcmp(window->name, "RSC Compiler") == 0;
+			});
+		if (!already_registered)
+			windows.push_back(CreateRscEditorWindow());
 	}
 	return windows;
 }

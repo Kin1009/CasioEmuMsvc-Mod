@@ -18,6 +18,7 @@ void SelectPluginsSettingsPage();
 #include "Shell/SessionHost.h"
 #include "ModelConfig.h"
 #include "ModelInfo.h"
+#include "Gui/ModelCatalog.hpp"
 #include "StartupUi/ModelImport.h"
 #include "Ext/MacWindow.h"
 #include "imgui/TextEditor.h"
@@ -274,12 +275,22 @@ struct State {
 	std::filesystem::path importPackagePath;
 	char importPassword[128]{};
 	struct ModelChoice {
-		std::string path;
+		std::string path;       // emulator model dir (empty for ROP-only entries)
 		std::string name;
-		std::string version;
-		std::string type;
+		std::string version;    // ROM path
+		std::string type;       // "CWX / U16" style hardware label
+		std::string hardware;   // short hardware name, e.g. "CWX"
+		std::string ropModel;   // RAC model dir name, empty when no ROP model
+		bool ropCapable = false; // RAC model has gadgets.txt + labels.txt
+		std::string source;     // metadata source label
+		std::string error;      // why an entry cannot be opened
+		bool openable = false;  // false for ROP-only / broken model dirs
 	};
+	// Openable entries and ROP-only/unavailable entries are kept apart so the
+	// session selftests can keep using modelChoices as "folders we can open".
+	// Both are rendered as one list, sorted by ModelCatalog.
 	std::vector<ModelChoice> modelChoices;
+	std::vector<ModelChoice> unavailableChoices;
 	bool modelChoicesLoaded = false;
 	std::string modelChoicesError;
 	std::string modelsOverride;
@@ -521,44 +532,32 @@ void LoadModelChoices() {
 		return;
 	g.modelChoicesLoaded = true;
 	g.modelChoices.clear();
+	g.unavailableChoices.clear();
 	g.modelChoicesError.clear();
-	std::error_code ec;
-	const std::filesystem::path models_root = ModelsDirectory();
-	if (models_root.empty()) {
-		g.modelChoicesError = "Choose a models folder.";
-		return;
-	}
-	if (!std::filesystem::is_directory(models_root, ec)) {
-		g.modelChoicesError = "Choose a models folder.";
-		return;
-	}
-	for (const auto& entry : std::filesystem::directory_iterator(models_root,
-			std::filesystem::directory_options::skip_permission_denied, ec)) {
-		if (ec) {
-			g.modelChoicesError = "Cannot read the models folder: " + ec.message();
-			break;
-		}
-		std::error_code entry_ec;
-		if (!entry.is_directory(entry_ec))
-			continue;
-		const std::string name = entry.path().filename().string();
-		if (name.empty() || name == ".online")
-			continue;
+
+	// One data-driven inventory: emulator model folders plus the RAC/CWiz ROP
+	// model directories discovered next to the app.  The catalog owns the
+	// sorting, pairing and error recovery; the chooser only renders it.
+	ModelCatalog& catalog = ModelCatalog::Instance();
+	catalog.Refresh(ModelsDirectory());
+	g.modelChoicesError = catalog.LastError();
+	for (const auto& entry : catalog.Models()) {
 		State::ModelChoice choice;
-		choice.path = entry.path().string();
-		choice.name = name;
-		ModelInfo info{};
-		std::string error;
-		if (LoadModelInfoFromFolder(entry.path(), info, nullptr, &error)) {
-			if (!info.model_name.empty())
-				choice.name = info.model_name;
-			choice.type = HardwareDisplayName(info.hardware_id);
-			choice.version = info.rom_path;
-		}
-		g.modelChoices.push_back(std::move(choice));
+		choice.path = entry.modelDir;
+		choice.name = entry.displayName;
+		choice.version = entry.romPath;
+		choice.hardware = entry.hardwareName;
+		choice.type = ModelHardwareLabel(entry);
+		choice.ropModel = entry.ropModel;
+		choice.ropCapable = entry.ropSupported;
+		choice.source = ModelSourceLabel(entry.source);
+		choice.error = entry.error;
+		choice.openable = entry.openable;
+		if (choice.openable)
+			g.modelChoices.push_back(std::move(choice));
+		else
+			g.unavailableChoices.push_back(std::move(choice));
 	}
-	std::sort(g.modelChoices.begin(), g.modelChoices.end(),
-		[](const State::ModelChoice& lhs, const State::ModelChoice& rhs) { return lhs.name < rhs.name; });
 }
 
 void OpenModelAt(const std::string& path) {
@@ -587,8 +586,10 @@ void OpenWelcomeTab() {
 }
 
 void RefreshModelChoices() {
+	ModelCatalog::Instance().Invalidate();
 	g.modelChoicesLoaded = false;
 	g.modelChoices.clear();
+	g.unavailableChoices.clear();
 }
 
 void ApplyShellImport(const std::filesystem::path& package_path, const std::string& password) {
@@ -1052,6 +1053,29 @@ bool MatchesFilter(const std::string& text, const std::string& filter) {
 	for (char ch : text)
 		haystack.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
 	return haystack.find(needle) != std::string::npos;
+}
+
+// Shared by the Welcome and Open Model lists: the search covers the model
+// name, hardware label, ROP model name and metadata source, so "cwii", "ROP"
+// and "580vnx" all find the right rows.
+bool MatchesModelChoice(const State::ModelChoice& choice, const std::string& query) {
+	return MatchesFilter(choice.name + " " + choice.type + " " + choice.hardware + " " +
+		choice.ropModel + " " + choice.source, query);
+}
+
+std::string ModelChoiceTooltip(const State::ModelChoice& choice) {
+	std::string text = choice.name;
+	text += "\n" + (choice.type.empty() ? "Unknown hardware" : choice.type);
+	if (!choice.ropModel.empty())
+		text += "\nROP target: " + choice.ropModel;
+	if (!choice.openable) {
+		text += "\n" + (choice.error.empty()
+			? "ROP target only - no emulator model installed" : choice.error);
+	}
+	else {
+		text += "\n" + (choice.path.empty() ? choice.version : choice.path);
+	}
+	return text;
 }
 
 void SetWorkspace(const std::string& folder) {
@@ -2352,21 +2376,39 @@ void RenderWelcome(const ThemePalette& palette) {
 		ImGui::BeginChild("##welcome_model_list",
 			ImVec2(0.0f, std::max(160.0f, body_height - 64.0f)), ImGuiChildFlags_Border);
 		int shown = 0;
-		for (const auto& choice : g.modelChoices) {
-			if (!MatchesFilter(choice.name + " " + choice.type, g.welcomeModelQuery))
-				continue;
+		bool opened = false;
+		auto draw_choice = [&](const State::ModelChoice& choice) {
+			if (!MatchesModelChoice(choice, g.welcomeModelQuery))
+				return;
 			++shown;
-			ImGui::PushID(choice.path.c_str());
-			if (ImGui::Selectable(choice.name.c_str(), false, ImGuiSelectableFlags_None,
-					ImVec2(ImGui::GetContentRegionAvail().x, 0.0f))) {
+			if (opened)
+				return;
+			ImGui::PushID((choice.name + "##" + choice.path + "##" + choice.ropModel).c_str());
+			const bool available = choice.openable;
+			const float row_width = ImGui::GetContentRegionAvail().x;
+			const float badge_width = choice.ropCapable ? 38.0f : 0.0f;
+			if (ImGui::Selectable(choice.name.c_str(), false,
+					available ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled,
+					ImVec2(row_width - badge_width, 0.0f))) {
 				OpenModelAt(choice.path);
-				ImGui::PopID();
-				break;
+				opened = true;
 			}
-			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s\n%s", choice.path.c_str(), choice.type.c_str());
+			if (ImGui::IsItemHovered()) {
+				const std::string tooltip = ModelChoiceTooltip(choice);
+				ImGui::SetTooltip("%s", tooltip.c_str());
+			}
+			if (badge_width > 0.0f) {
+				ImGui::SameLine();
+				ImGui::PushStyleColor(ImGuiCol_Text, palette.accent);
+				ImGui::TextUnformatted("ROP");
+				ImGui::PopStyleColor();
+			}
 			ImGui::PopID();
-		}
+		};
+		for (const auto& choice : g.modelChoices)
+			draw_choice(choice);
+		for (const auto& choice : g.unavailableChoices)
+			draw_choice(choice);
 		if (shown == 0)
 			ImGui::TextDisabled("%s", L("Shell.NoModelsFound", "No models found."));
 		ImGui::EndChild();
@@ -3933,21 +3975,51 @@ void RenderOverlays(const ThemePalette& palette) {
 			std::string first_match;
 			int shown = 0;
 			ImGui::BeginChild("##open_model_list", ImVec2(0, 0), ImGuiChildFlags_None);
-			for (const auto& choice : g.modelChoices) {
-				if (!MatchesFilter(choice.name + " " + choice.type, g.openModelQuery))
-					continue;
-				if (first_match.empty())
+			auto draw_choice = [&](const State::ModelChoice& choice) {
+				if (!MatchesModelChoice(choice, g.openModelQuery))
+					return;
+				if (choice.openable && first_match.empty())
 					first_match = choice.path;
 				if (++shown > 200)
-					break;
-				const std::string label = choice.name + "##" + choice.path;
-				if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick)) {
-					if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) || submitted)
+					return;
+				if (choice.openable) {
+					ImGui::PushID((choice.name + "##" + choice.path).c_str());
+				}
+				const float badge_width = choice.ropCapable ? 40.0f : 0.0f;
+				const float hardware_width = choice.hardware.empty() ? 0.0f : 72.0f;
+				const float row_width = ImGui::GetContentRegionAvail().x -
+					badge_width - hardware_width;
+				const std::string label = choice.name + "##" + choice.path +
+					"##" + choice.ropModel;
+				const auto flags = choice.openable
+					? ImGuiSelectableFlags_AllowDoubleClick : ImGuiSelectableFlags_Disabled;
+				if (ImGui::Selectable(label.c_str(), false, flags,
+						ImVec2(row_width, 0.0f))) {
+					if (choice.openable &&
+							(ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) || submitted))
 						OpenModelAt(choice.path);
 				}
-				if (ImGui::IsItemHovered())
-					ImGui::SetTooltip("%s\n%s", choice.path.c_str(), choice.type.c_str());
-			}
+				if (ImGui::IsItemHovered()) {
+					const std::string tooltip = ModelChoiceTooltip(choice);
+					ImGui::SetTooltip("%s", tooltip.c_str());
+				}
+				if (badge_width > 0.0f) {
+					ImGui::SameLine();
+					ImGui::PushStyleColor(ImGuiCol_Text, palette.accent);
+					ImGui::TextUnformatted("ROP");
+					ImGui::PopStyleColor();
+				}
+				if (hardware_width > 0.0f) {
+					ImGui::SameLine();
+					ImGui::TextDisabled("%s", choice.hardware.c_str());
+				}
+				if (choice.openable)
+					ImGui::PopID();
+			};
+			for (const auto& choice : g.modelChoices)
+				draw_choice(choice);
+			for (const auto& choice : g.unavailableChoices)
+				draw_choice(choice);
 			if (shown == 0)
 				ImGui::TextDisabled(g.modelChoicesError.empty()
 					? "No models found"

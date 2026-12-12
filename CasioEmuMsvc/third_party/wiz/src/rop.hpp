@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "rop_model.hpp"
 #include "targets.hpp"
 
 namespace wiz {
@@ -46,14 +47,16 @@ struct RopResult {
     uint32_t launcher_base = 0x8154;
     bool launcher_simple = false;   // #launcher simple / explicit stub address
     std::string launcher_hex;   // space-separated bytes, for pasting into a program
-    std::string model;   // "580" or "880"
+    std::string model;   // canonical RAC model id ("580", "880", "cy23d", ...)
     // Labels, label-relative address words and string literals, for --emit-rsc.
     std::vector<RopRscItem> rsc;
 };
 
-// Compile CWiz-syntax ROP source. `model` is "580" or "880".  `target` selects
-// the RAM map (e.g. "cwapp"); empty derives it from `model`, so existing
-// callers keep their behaviour and verified payload bytes.
+// Compile CWiz-syntax ROP source.  `model` is any model id registered from
+// tools/rac-compiler/*/config.json ("580", "880", "cy23d", "991cnx_vf", ...).
+// `target` selects the RAM map (e.g. "cwapp"); empty derives it from `model`,
+// falling back to the model family's target for newly discovered models so
+// existing callers keep their behaviour and verified payload bytes.
 RopResult build_rop(const std::string& source, const std::string& model,
                     const std::string& language = "cwiz",
                     const std::string& target = std::string());

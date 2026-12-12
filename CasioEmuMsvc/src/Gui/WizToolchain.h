@@ -11,7 +11,11 @@
 //                  and build output are side by side, like the Rop Compiler, and
 //                  the diagnostics live in a panel below. "Build & Run"
 //                  compiles the program and loads the image into the running
-//                  model, so an edit-run loop needs no external tools.
+//                  model, so an edit-run loop needs no external tools. The
+//                  document strip shows the language and target model, and the
+//                  Model combo is sourced from ModelCatalog when available.
+//                  A basic .rsc mode remains here for compatibility; the full
+//                  RAC IDE lives in RscEditor.cpp ("RSC Compiler").
 //
 //   Calculator - the complete calculator (face, keys and LCD) as a normal
 //                debugger window. There is no separate OS calculator window.

@@ -13,6 +13,8 @@
 // The Wiz language is described in the Wiz repository (`docs/GUIDE.md`).
 #include "WizToolchain.h"
 
+#include "WizEditorPanel.hpp"
+
 #include "Chipset/Chipset.hpp"
 #include "Chipset/ePSCpu.h"
 #include "Ext/RomPackage.h"
@@ -55,6 +57,11 @@ bool g_shellBuildRunRequest = false;
 #include "Ui.hpp"
 
 namespace {
+
+// Aliases keep the build pipeline untouched while the shared header owns the
+// RSC language and the diagnostic palette (both are reused by RscEditor.cpp).
+using Sev = casioemu::wizui::DiagSeverity;
+using Diag = casioemu::wizui::SourceDiag;
 
 bool SourceHasCwapp(const std::string& src) {
 	size_t pos = 0;
@@ -270,20 +277,10 @@ const TargetChoice kTargets[] = {
 
 const char* kLanguages[] = {"Auto (by file name)", "Wiz (.wz)", "CWiz (.cwiz)", "RSC / RAC (.rsc)"};
 
-TextEditor::LanguageDefinition MakeRscLanguage() {
-	TextEditor::LanguageDefinition language;
-	language.mName = "RSC / RAC";
-	language.mCaseSensitive = false;
-	language.mSingleLineComment = "#";
-	for (const char* word : {"section", "main", "launcher", "at", "backup", "org", "lbl",
-		"hex", "call", "eval", "adr", "pr_org", "pr_backup", "pop", "sp"})
-		language.mKeywords.insert(word);
-	language.mTokenRegexStrings = {
-		{ "\\b(0[xX][0-9a-fA-F]+|[0-9]+)\\b", TextEditor::PaletteIndex::Number },
-		{ "\"([^\"\\\\]|\\\\.)*\"", TextEditor::PaletteIndex::String },
-	};
-	return language;
-}
+// The RSC language definition now lives in WizEditorPanel.hpp so the dedicated
+// RSC editor and this window highlight RSC identically.  Use the shared factory
+// everywhere a document is loaded.
+using casioemu::wizui::MakeRscLanguage;
 
 const char* kSampleCwiz =
 	"// CWiz - the C-syntax language of the Wiz toolchain. Build it here, then\n"
@@ -316,34 +313,8 @@ const char* kSampleWiz =
 	"    while True:\n"
 	"        delay(2)\n";
 
-enum class Sev { Error, Warning, Note };
-
-struct Diag {
-	Sev sev = Sev::Error;
-	int line = -1;
-	int col = -1;
-	std::string msg;
-};
-
-ImVec4 DiagColor(Sev sev) {
-	const bool dark = ThemeManager::Instance().IsDarkMode();
-	switch (sev) {
-	case Sev::Error:
-		return dark ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f) : ImVec4(0.70f, 0.05f, 0.05f, 1.0f);
-	case Sev::Warning:
-		return dark ? ImVec4(0.95f, 0.80f, 0.20f, 1.0f) : ImVec4(0.60f, 0.38f, 0.00f, 1.0f);
-	default:
-		return dark ? ImVec4(0.45f, 0.75f, 0.95f, 1.0f) : ImVec4(0.05f, 0.35f, 0.65f, 1.0f);
-	}
-}
-
-const char* SevName(Sev sev) {
-	switch (sev) {
-	case Sev::Error:   return "error";
-	case Sev::Warning: return "warning";
-	default:           return "note";
-	}
-}
+using casioemu::wizui::DiagColor;
+inline const char* SevName(Sev sev) { return casioemu::wizui::DiagName(sev); }
 
 // ---------------------------------------------------------------- the window
 class ToolchainWindow : public UIWindow {
@@ -354,6 +325,7 @@ public:
 		std::snprintf(file_name_, sizeof(file_name_), "%s", "program.cwiz");
 		editor_.SetLanguageDefinition(TextEditor::LanguageDefinition::CPlusPlus());
 		editor_.SetText(kSampleCwiz);
+		MarkSaved();
 		AddLog(Sev::Note, "Wiz toolchain " WIZ_VERSION " - see the Wiz repository for the language reference.");
 	}
 
@@ -363,7 +335,6 @@ public:
 		std::snprintf(file_name_, sizeof(file_name_), "%s", name.c_str());
 		working_dir_ = source.parent_path().string();
 		editor_.SetText(text);
-		editor_.SetLanguageDefinition(source.extension() == ".rsc" ? MakeRscLanguage() : TextEditor::LanguageDefinition::CPlusPlus());
 		editor_.SetErrorMarkers({});
 		diags_.clear();
 		log_.clear();
@@ -376,6 +347,8 @@ public:
 			lang_idx_ = 3;
 			picked_target_ = true;
 		}
+		ApplyLanguageForDocument();
+		MarkSaved();
 		return true;
 	}
 
@@ -537,6 +510,76 @@ private:
 		// No (or an unknown) extension: follow the target's language instead of
 		// silently parsing a CWiz sample as Wiz.
 		return kTargets[target_idx_].lang;
+	}
+
+	// ------------------------------------------------------- file / UI state
+	casioemu::wizui::SourceKind CurrentKind() const {
+		if (lang_idx_ == 1) return casioemu::wizui::SourceKind::Wiz;
+		if (lang_idx_ == 3) return casioemu::wizui::SourceKind::Rsc;
+		if (lang_idx_ == 2) return casioemu::wizui::SourceKind::Cwiz;
+		return casioemu::wizui::KindForPath(file_name_);
+	}
+
+	const char* CurrentLanguageLabel() const {
+		return casioemu::wizui::KindLabel(CurrentKind());
+	}
+
+	void ApplyLanguageForDocument() {
+		editor_.SetLanguageDefinition(
+			CurrentKind() == casioemu::wizui::SourceKind::Rsc
+				? MakeRscLanguage()
+				: TextEditor::LanguageDefinition::CPlusPlus());
+	}
+
+	// The editor clears IsTextChanged() on every Render(), so latch it there.
+	void SyncDirty() {
+		if (editor_.IsTextChanged())
+			dirty_ = true;
+	}
+
+	void MarkSaved() {
+		saved_text_ = editor_.GetText();
+		dirty_ = false;
+	}
+
+	bool DocumentModified() const {
+		return dirty_ || saved_text_ != editor_.GetText();
+	}
+
+	std::string StatusSummary() const {
+		if (!rop_bytes_.empty())
+			return wiz::fmt("chain %zu bytes @ %04X  |  launcher %zu @ %04X",
+				rop_bytes_.size(), rop_base_, rop_launcher_.size(), rop_launcher_base_);
+		if (built_ok_ && !last_build_.rom.empty())
+			return wiz::fmt("image %zu bytes  |  %s", last_build_.rom.size(), TargetName());
+		return std::string("no build result yet");
+	}
+
+	bool DiagPassesFilter(Sev severity) const {
+		if (diag_filter_ == 1) return severity != Sev::Note;
+		if (diag_filter_ == 2) return severity == Sev::Error;
+		return true;
+	}
+
+	// A model picked from ModelCatalog is a UI hint: map it onto the nearest
+	// ClassWiz build target, leaving every compiler call unchanged.
+	void ApplyCatalogModel(size_t index) {
+		const auto models = casioemu::wizui::CatalogModels();
+		if (index >= models.size())
+			return;
+		const auto& model = models[index];
+		const bool is_880 = model.hardware_target == "cwii" ||
+			casioemu::wizui::Is880Name(model.name) ||
+			model.hardware_id == casioemu::HW_CLASSWIZ_II;
+		if (!is_880 && model.hardware_target != "cw" &&
+			!casioemu::wizui::IsCwModelName(model.name)) {
+			AddLog(Sev::Warning, "model " + model.name + " has no Wiz/CWiz target; keeping " +
+				std::string(TargetName()));
+			return;
+		}
+		target_idx_ = is_880 ? 0 : 1;
+		picked_target_ = true;
+		AddLog(Sev::Note, "model " + model.name + " -> target " + std::string(TargetName()));
 	}
 
 	// The model in the emulator decides which calculator we program for.
@@ -1524,6 +1567,7 @@ private:
 		std::filesystem::create_directories(directory, ec);
 		src_path_ = (std::filesystem::path(directory) / std::string(file_name_)).string();
 		WriteFile(src_path_, editor_.GetText());
+		MarkSaved();
 		AddLog(Sev::Note, "saved " + src_path_);
 	}
 
@@ -1539,7 +1583,8 @@ private:
 		}
 		std::string text{std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
 		editor_.SetText(text);
-		editor_.SetLanguageDefinition(std::filesystem::path(path).extension() == ".rsc" ? MakeRscLanguage() : TextEditor::LanguageDefinition::CPlusPlus());
+		ApplyLanguageForDocument();
+		MarkSaved();
 		SyncPadFromSource(text);
 		src_path_ = path;
 		AddLog(Sev::Note, "loaded " + path);
@@ -1554,8 +1599,6 @@ private:
 		}
 		std::string text{std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
 		editor_.SetText(text);
-		if (path.extension() == ".rsc")
-			editor_.SetLanguageDefinition(MakeRscLanguage());
 		SyncPadFromSource(text);
 		editor_.SetCursorPosition(TextEditor::Coordinates());
 
@@ -1563,6 +1606,8 @@ private:
 		std::snprintf(file_name_, sizeof file_name_, "%s", name.c_str());
 		const std::string ext = path.extension().string();
 		lang_idx_ = (ext == ".wz") ? 1 : (ext == ".rsc" ? 3 : 2);
+		ApplyLanguageForDocument();
+		MarkSaved();
 		if (ext == ".cwapplink") {
 			target_idx_ = 2;
 			picked_target_ = true;
@@ -1686,22 +1731,28 @@ private:
 		if (!ImGui::BeginMenuBar())
 			return;
 		if (ImGui::BeginMenu("File")) {
-			if (ImGui::MenuItem("New CWiz sample (.cwiz)", nullptr, false, true)) {
+			if (ImGui::MenuItem("New CWiz sample (.cwiz)", "Ctrl+N", false, true)) {
 				std::snprintf(file_name_, sizeof file_name_, "%s", "program.cwiz");
 				lang_idx_ = 2;
 				editor_.SetText(kSampleCwiz);
+				ApplyLanguageForDocument();
+				MarkSaved();
 			}
 			if (ImGui::MenuItem("New Wiz sample (.wz)", nullptr, false, true)) {
 				std::snprintf(file_name_, sizeof file_name_, "%s", "program.wz");
 				lang_idx_ = 1;
 				editor_.SetText(kSampleWiz);
+				ApplyLanguageForDocument();
+				MarkSaved();
 			}
-			if (ImGui::MenuItem("New RSC source (.rsc)", nullptr, false, true)) {
+			if (ImGui::MenuItem("New RSC program (.rsc)", nullptr, false, true)) {
 				std::snprintf(file_name_, sizeof file_name_, "%s", "program.rsc");
 				lang_idx_ = 3;
 				target_idx_ = 3;
 				editor_.SetLanguageDefinition(MakeRscLanguage());
-				editor_.SetText("@section.main at 0xe9e0 backup 0xe9e0\n\n@section.launcher at 0xd180\n");
+				editor_.SetText(casioemu::wizui::kRscProgramTemplate);
+				MarkSaved();
+				AddLog(Sev::Note, "new RSC program - use the dedicated RSC Compiler window for the full RAC IDE");
 			}
 			if (ImGui::MenuItem("Save", "Ctrl+S"))
 				SaveSource();
@@ -1751,6 +1802,9 @@ private:
 	}
 
 	void RenderToolbar() {
+		// Row 1: what we are editing and for which machine.  The Model combo is
+		// only shown when ModelCatalog is present; otherwise Target is the model
+		// chooser, exactly as before.
 		ChooserLabel("Target");
 		float target_width = 0.0f;
 		for (const auto& choice : kTargets)
@@ -1760,21 +1814,60 @@ private:
 		if (ImGui::BeginCombo("##wiz_target", kTargets[target_idx_].label)) {
 			for (int i = 0; i < IM_ARRAYSIZE(kTargets); ++i) {
 				const bool selected = i == target_idx_;
-				if (ImGui::Selectable(kTargets[i].label, selected))
+				if (ImGui::Selectable(kTargets[i].label, selected)) {
 					target_idx_ = i;
+					model_choice_ = -1;   // an explicit target wins over a catalog model
+				}
 				if (selected)
 					ImGui::SetItemDefaultFocus();
 			}
 			ImGui::EndCombo();
 		}
+
+		const auto catalog_models = casioemu::wizui::CatalogModels();
+		if (!catalog_models.empty()) {
+			ImGui::SameLine();
+			ImGui::TextDisabled("|");
+			ImGui::SameLine();
+			ChooserLabel("Model");
+			ImGui::SetNextItemWidth(170.0f);
+			const bool following = model_choice_ < 0 || static_cast<size_t>(model_choice_) >= catalog_models.size();
+			const std::string model_label = following
+				? "Follow session"
+				: catalog_models[static_cast<size_t>(model_choice_)].name;
+			if (ImGui::BeginCombo("##wiz_model", model_label.c_str())) {
+				if (ImGui::Selectable("Follow session", following))
+					model_choice_ = -1;
+				for (size_t i = 0; i < catalog_models.size(); ++i) {
+					const bool selected = static_cast<int>(i) == model_choice_;
+					if (ImGui::Selectable(catalog_models[i].name.c_str(), selected)) {
+						model_choice_ = static_cast<int>(i);
+						ApplyCatalogModel(i);
+					}
+					if (selected)
+						ImGui::SetItemDefaultFocus();
+				}
+				ImGui::EndCombo();
+			}
+			if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+				ImGui::BeginTooltip();
+				ImGui::TextUnformatted("Choose a model from ModelCatalog; Wiz maps it to the closest ClassWiz target.");
+				ImGui::EndTooltip();
+			}
+		}
+
+		ImGui::SameLine();
+		ImGui::TextDisabled("|");
 		ImGui::SameLine();
 		ChooserLabel("Language");
-		ImGui::SetNextItemWidth(180.0f);
+		ImGui::SetNextItemWidth(170.0f);
 		if (ImGui::BeginCombo("##wiz_language", kLanguages[lang_idx_])) {
 			for (int i = 0; i < IM_ARRAYSIZE(kLanguages); ++i) {
 				const bool selected = i == lang_idx_;
-				if (ImGui::Selectable(kLanguages[i], selected))
+				if (ImGui::Selectable(kLanguages[i], selected)) {
 					lang_idx_ = i;
+					ApplyLanguageForDocument();
+				}
 				if (selected)
 					ImGui::SetItemDefaultFocus();
 			}
@@ -1782,8 +1875,14 @@ private:
 		}
 		ImGui::SameLine();
 		ChooserLabel("File");
-		ImGui::SetNextItemWidth(220.0f);
-		ImGui::InputText("##wiz_file", file_name_, sizeof(file_name_));
+		ImGui::SetNextItemWidth(190.0f);
+		if (ImGui::InputText("##wiz_file", file_name_, sizeof(file_name_)))
+			dirty_ = true;   // renaming an unsaved document is an edit
+
+		// Row 2: actions.  Wrap before the buttons if the first row filled the
+		// window instead of letting controls fall off the right edge.
+		if (ImGui::GetCursorPosX() + 430.0f > ImGui::GetWindowContentRegionMax().x)
+			ImGui::NewLine();
 
 		// Primary actions: green when the last build succeeded, red otherwise,
 		// matching the Rop Compiler's compile button.
@@ -1799,12 +1898,19 @@ private:
 		ImGui::PopStyleColor(3);
 		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
 			ImGui::BeginTooltip();
-			ImGui::TextDisabled("F5");
+			ImGui::TextDisabled("F5 / Ctrl+B");
 			ImGui::EndTooltip();
 		}
 		ImGui::SameLine();
 		if (ImGui::Button("Build & Run"))
 			DoBuild(true);
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+			ImGui::BeginTooltip();
+			ImGui::TextDisabled("Ctrl+F5");
+			ImGui::EndTooltip();
+		}
+		ImGui::SameLine();
+		ImGui::TextDisabled("|");
 		ImGui::SameLine();
 		if (ImGui::Button("Lint"))
 			RunLint();
@@ -1812,8 +1918,11 @@ private:
 		if (ImGui::Button("Preprocess"))
 			DoPreprocess();
 		ImGui::SameLine();
-		if (ImGui::Button("Save"))
-			SaveSource();
+		{
+			const std::string save_label = DocumentModified() ? "Save*" : "Save";
+			if (ImGui::Button(save_label.c_str()))
+				SaveSource();
+		}
 		ImGui::SameLine();
 		if (ImGui::Button("Load"))
 			LoadSource();
@@ -1829,6 +1938,8 @@ private:
 		}
 
 		if (Is580()) {
+			ImGui::SameLine();
+			ImGui::TextDisabled("|");
 			ImGui::SameLine();
 			ChooserLabel("Slot");
 			ImGui::SetNextItemWidth(58.0f);
@@ -1847,17 +1958,46 @@ private:
 
 	void RenderSourcePanel(float height) {
 		ImGui::BeginChild("##wiz_source_panel", ImVec2(-1, height), true);
-		ImGui::TextUnformatted("Source");
+
+		// Document tab strip.  The shell already shows the tool tab; this strip
+		// identifies the *document* inside it, its language, target and dirty
+		// state, so a CWiz/RSC file is never ambiguous.
+		const float tab_height = ImGui::GetFrameHeight() + 6.0f;
+		ImGui::BeginChild("##wiz_tabstrip", ImVec2(-1, tab_height), false,
+			ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+		const bool modified = DocumentModified();
+		const std::string tab_label = wiz::fmt("%s%s", file_name_, modified ? "*" : "");
+		ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+		if (ImGui::Button(tab_label.c_str(), ImVec2(std::min(260.0f, ImGui::CalcTextSize(tab_label.c_str()).x + 24.0f), 0.0f))) {
+			// A single-document editor: clicking the tab focuses the source.
+			ImGui::SetKeyboardFocusHere(0);
+		}
+		ImGui::PopStyleColor();
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+			ImGui::BeginTooltip();
+			ImGui::TextUnformatted(modified ? "The document has unsaved changes (Ctrl+S)."
+										   : "The document matches the last save.");
+			ImGui::EndTooltip();
+		}
+		const std::string badges = wiz::fmt("%s  |  %s", CurrentLanguageLabel(), kTargets[target_idx_].label);
+		const float badge_width = ImGui::CalcTextSize(badges.c_str()).x + 8.0f;
 		ImGui::SameLine();
-		ImGui::TextDisabled("%s  -  %s", file_name_, TargetName());
+		ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
+			ImGui::GetWindowContentRegionMax().x - badge_width));
+		ImGui::TextDisabled("%s", badges.c_str());
+		ImGui::EndChild();
 		ImGui::Separator();
 
-		const float status_height = ImGui::GetTextLineHeightWithSpacing() + 2.0f;
+		const float status_height = 2.0f * ImGui::GetTextLineHeightWithSpacing() + 4.0f;
 		const float editor_height = std::max(80.0f, ImGui::GetContentRegionAvail().y - status_height);
 		editor_.Render("##wiz_source", ImVec2(-1, editor_height), true);
+		SyncDirty();
+
 		const auto cursor = editor_.GetCursorPosition();
-		ImGui::TextDisabled("Ln %d, Col %d   |   %d lines", cursor.mLine + 1, cursor.mColumn + 1,
-							editor_.GetTotalLines());
+		ImGui::TextDisabled("Ln %d, Col %d   |   %d lines   |   %s", cursor.mLine + 1,
+			cursor.mColumn + 1, editor_.GetTotalLines(), CurrentLanguageLabel());
+		const std::string status = StatusSummary();
+		ImGui::TextDisabled("%s   |   %s", modified ? "modified" : "saved", status.c_str());
 		ImGui::EndChild();
 	}
 
@@ -1959,24 +2099,55 @@ private:
 		if (ImGui::SmallButton("Lint now"))
 			RunLint();
 		ImGui::SameLine();
-		ImGui::TextDisabled("compiler diagnostics + unused/shadowing/unreachable/style rules");
-		ImGui::Separator();
+		if (ImGui::SmallButton("Clear")) {
+			diags_.clear();
+			editor_.SetErrorMarkers({});
+			editor_.SetDiagnosticMarkers({});
+		}
+		ImGui::SameLine();
+		ImGui::TextDisabled("compiler diagnostics + style rules");
 
-		int errors = 0, warnings = 0, notes = 0;
-		for (const Diag& d : diags_) {
-			errors += d.sev == Sev::Error ? 1 : 0;
-			warnings += d.sev == Sev::Warning ? 1 : 0;
-			notes += d.sev == Sev::Note ? 1 : 0;
+		// Coloured count chips double as filters, so a noisy lint run can be
+		// narrowed to errors without scrolling past notes.
+		const auto counts = casioemu::wizui::CountDiagnostics(diags_);
+		ImGui::Separator();
+		const char* filters[] = {"All", "Problems", "Errors"};
+		for (int i = 0; i < 3; ++i) {
+			if (i) ImGui::SameLine();
+			const bool active = diag_filter_ == i;
+			if (active)
+				ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+			if (ImGui::SmallButton(filters[i]))
+				diag_filter_ = i;
+			if (active)
+				ImGui::PopStyleColor();
 		}
-		if (diags_.empty()) {
+		ImGui::SameLine();
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, DiagColor(Sev::Error));
+			ImGui::Text("%d E", counts.errors);
+			ImGui::PopStyleColor();
+		}
+		ImGui::SameLine();
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, DiagColor(Sev::Warning));
+			ImGui::Text("%d W", counts.warnings);
+			ImGui::PopStyleColor();
+		}
+		ImGui::SameLine();
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, DiagColor(Sev::Note));
+			ImGui::Text("%d N", counts.notes);
+			ImGui::PopStyleColor();
+		}
+		if (diags_.empty())
 			ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.35f, 1.0f), "No diagnostics.");
-		} else {
-			ImGui::Text("%d error(s), %d warning(s), %d note(s)", errors, warnings, notes);
-		}
 
 		ImGui::BeginChild("##wiz_lint", ImVec2(-1, -1), false);
 		for (size_t i = 0; i < diags_.size(); ++i) {
 			const Diag& d = diags_[i];
+			if (!DiagPassesFilter(d.sev))
+				continue;
 			ImGui::PushID(static_cast<int>(i));
 			ImGui::PushStyleColor(ImGuiCol_Text, DiagColor(d.sev));
 			ImGui::TextUnformatted(SevName(d.sev));
@@ -1997,14 +2168,32 @@ private:
 	void HandleShortcuts() {
 		const ImGuiIO& io = ImGui::GetIO();
 		const bool mod = io.ConfigMacOSXBehaviors ? (io.KeySuper || io.KeyCtrl) : io.KeyCtrl;
+		// Build: F5 builds, Ctrl/Super+F5 builds and runs (F5 alone keeps the
+		// historical meaning), Ctrl+B is a familiar editor alternative.
 		if (ImGui::IsKeyPressed(ImGuiKey_F5))
 			DoBuild(mod);
+		if (mod && ImGui::IsKeyPressed(ImGuiKey_B))
+			DoBuild(false);
 		if (mod && ImGui::IsKeyPressed(ImGuiKey_L))
 			RunLint();
 		if (mod && ImGui::IsKeyPressed(ImGuiKey_S))
 			SaveSource();
 		if (mod && ImGui::IsKeyPressed(ImGuiKey_O))
 			LoadSource();
+		if (mod && ImGui::IsKeyPressed(ImGuiKey_N)) {
+			std::snprintf(file_name_, sizeof file_name_, "%s", "program.cwiz");
+			lang_idx_ = 2;
+			editor_.SetText(kSampleCwiz);
+			ApplyLanguageForDocument();
+			MarkSaved();
+			AddLog(Sev::Note, "new CWiz sample");
+		}
+		if (mod && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_E)) {
+			diags_.clear();
+			editor_.SetErrorMarkers({});
+			editor_.SetDiagnosticMarkers({});
+			AddLog(Sev::Note, "diagnostics cleared");
+		}
 	}
 
 	void RenderResultTab() {
@@ -2302,6 +2491,12 @@ private:
 	TextEditor editor_;
 	bool palette_dark_ = false;
 	bool palette_ready_ = false;
+	// File state. `TextEditor::IsTextChanged()` only reports the current frame,
+	// so a separate snapshot keeps the tab's dirty marker stable between frames.
+	std::string saved_text_;
+	bool dirty_ = false;
+	int diag_filter_ = 0;              // 0 all, 1 errors + warnings, 2 errors only
+	int model_choice_ = -1;            // -1 = follow the running session
 	int target_idx_ = 0;
 	int lang_idx_ = 0;
 	int slot_ = 0;

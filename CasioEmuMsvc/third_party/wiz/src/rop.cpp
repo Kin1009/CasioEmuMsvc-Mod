@@ -3,7 +3,7 @@
 // The language is CWiz's C-like syntax with several extra directives:
 //
 //   #rop                 selects the ROP backend
-//   #for 580 | 880       picks the gadget database
+//   #for <model>         picks the RAC model (gadget DB, #org, launcher, wrapper)
 //   #org E9E0            payload base address (the `opn` of hdcompiler)
 //   #launcher common     the "launcher chung": copies the payload to its
 //                        execution address and jumps into it
@@ -59,33 +59,86 @@ namespace wiz {
 
 // ---- ROP model helpers ----------------------------------------------------
 namespace {
-// CY-23D is an nX-U16/100 sibling of the 580: it reuses the 580 gadget
-// *semantics* (and therefore the compiler's gadget DB) but its RAC model
-// directory has converted gadget addresses.  Keep the model name distinct so
-// the RAC `cy23d/` model is selected, while 580/880 stay byte-for-byte intact.
-inline bool rop_is_880(const std::string& m) { return m == "880"; }
-inline bool rop_is_cy23d(const std::string& m) { return m == "cy23d"; }
-inline std::string rop_db_model(const std::string& m) {
-    return rop_is_880(m) ? "880" : "580";
+// All model-specific values now come from the descriptor registry in
+// rop_model.hpp: the registry is built from tools/rac-compiler/*/config.json
+// plus each model's gadgets/labels/disassembly evidence and an optional
+// rop_model.json override.  The wrappers below keep the call sites readable;
+// 580/880/cy23d resolve to exactly their historical values.
+inline const rop_model::RopModel& rop_desc(const std::string& m) {
+    return rop_model::resolve_model(m);
 }
+inline bool rop_is_880(const std::string& m) { return rop_desc(m).family == "880"; }
 inline std::string rac_model_dir(const std::string& m) {
-    return rop_is_880(m) ? "880btg" : (rop_is_cy23d(m) ? "cy23d" : "580vnx");
+    const auto& d = rop_desc(m);
+    return d.valid ? d.dir : "580vnx";
 }
-inline uint32_t rop_default_org(const std::string& m) {
-    if (rop_is_880(m)) return 0xE330u;
-    if (rop_is_cy23d(m)) return 0xE9D4u;  // cwapp stack/inject scratch E9D4-ED7F
-    return 0xE9E0u;
-}
-// The CY-23D program input area is D180: CY-23D ROM 0xDBE6 clears it with the
-// same `ST R0,D180` as the 580 firmware, and the community launcher lives in
-// that input area on both targets.  `#launcher <address>` overrides this.
+inline uint32_t rop_default_org(const std::string& m) { return rop_desc(m).org; }
 inline uint32_t rop_default_launcher_base(const std::string& m) {
-    return rop_is_880(m) ? 0x9268u : 0xD180u;
+    return rop_desc(m).launcher_base;
 }
-// RAC `call` target of the BL-memcpy wrapper used by the common launcher.
-// CY-23D's wrapper (BL 2F980; POP ER0; POP PC) is at 0x0A558, not 0x09451.
 inline std::string rac_memcpy_wrapper(const std::string& m) {
-    return rop_is_cy23d(m) ? "0A558" : "09451";
+    return rop_desc(m).memcpy_wrapper;
+}
+
+// Canonical model id used in RopResult/RAC output.  Unknown names keep the
+// historical "580" fallback (and select the family's RAM map below).
+std::string rop_canonical_model(const std::string& model) {
+    const auto& d = rop_model::resolve_model(model);
+    if (d.valid) return d.id;
+    std::string canon;
+    if (canonical_target_name(model, canon) &&
+        (canon == "580" || canon == "880" || canon == "cy23d"))
+        return canon;
+    return "580";
+}
+
+// `select_sections()` only knows the fixed Target list.  A newly discovered
+// model's `#for <model>` header is therefore rewritten to the family's target
+// ("cw"/"cwii") before section selection.  Section headers are dropped from
+// the selected output, so this never changes the ROP source the emitter sees;
+// the model id itself still comes from the `#for`/CLI model argument.
+std::string normalize_section_headers(const std::string& source) {
+    std::istringstream in(source);
+    std::ostringstream out;
+    std::string line;
+    bool first = true;
+    while (std::getline(in, line)) {
+        std::string t = strip(line);
+        if (t.rfind("#for", 0) == 0 && t.size() > 5 &&
+            (t[4] == ' ' || t[4] == '\t')) {
+            std::istringstream ls(t.substr(5));
+            std::string name;
+            if (ls >> name) {
+                const auto& d = rop_model::resolve_model(name);
+                if (d.valid && !d.id.empty()) {
+                    std::string canon;
+                    if (!canonical_target_name(name, canon) ||
+                        (canon != "580" && canon != "880" && canon != "cy23d")) {
+                        const std::string family_target = d.family == "880" ? "cwii" : "cw";
+                        size_t rest = line.find(name);
+                        if (rest != std::string::npos)
+                            line.replace(rest, name.size(), family_target);
+                    }
+                }
+            }
+        }
+        if (!first) out << "\n";
+        first = false;
+        out << line;
+    }
+    return out.str();
+}
+
+// Newly discovered models have no entry in the compiler's Target table; use
+// the family target ("cwii" for 880, "cw" for 580) for section selection and
+// placement checks.  An explicit --target is always honoured as before.
+const Target& rop_target_for(const std::string& model, const std::string& explicit_target) {
+    if (!explicit_target.empty()) return get_target(explicit_target);
+    try {
+        return get_target(model);
+    } catch (const std::exception&) {
+        return get_target(rop_is_880(model) ? "cwii" : "cw");
+    }
 }
 } // namespace
 
@@ -767,6 +820,7 @@ struct Db {
     std::unordered_map<std::string, uint32_t> data;
     std::string model;
     void load(const char* text) {
+        if (!text) return;
         std::istringstream in(text);
         std::string line;
         while (std::getline(in, line)) {
@@ -791,6 +845,14 @@ struct Db {
             }
         }
     }
+    // Layer a model's own gadget/label tables over the embedded family DB.
+    // Every address comes from the model's committed disassembly evidence;
+    // entries absent from the model files keep the documented family value.
+    void load_file(const std::string& path) {
+        bool ok = false;
+        const std::string text = read_text_file(path, &ok);
+        if (ok) load(text.c_str());
+    }
     static std::string key(const std::string& s) {
         std::string r;
         for (char c : s)
@@ -802,6 +864,56 @@ struct Db {
         return it == labels.end() ? 0xFFFFFFFFu : it->second;
     }
 };
+
+// Load the gadget DB for a model.  The two verified built-ins keep their
+// embedded tables byte-for-byte (the RAC goldens pin them).  Every other
+// model starts from its documented family table and then overlays its own
+// gadgets.txt / labels.txt, so all addresses are ROM-backed evidence.
+void load_model_db(Db& db, const std::string& model) {
+    const auto& d = rop_desc(model);
+    db.model = d.db_family;
+    if (model == "580") { db.load(ROP_DB_580); return; }
+    if (model == "880") { db.load(ROP_DB_880); return; }
+    db.load(d.db_family == "880" ? ROP_DB_880 : ROP_DB_580);
+    const std::string dir = rop_model::model_dir_path(d.dir);
+    if (!dir.empty()) {
+        db.load_file(dir + "/gadgets.txt");
+        db.load_file(dir + "/labels.txt");
+        for (const auto& a : d.aliases) {
+            const uint32_t addr = db.find_gadget(a.second);
+            if (addr != 0xFFFFFFFFu) db.labels[Db::key(a.first)] = addr;
+        }
+    }
+}
+
+// Render the @section.launcher body from the model descriptor.  The 580/880
+// templates reproduce their historical lines verbatim; a new model only has
+// to describe its shape (and the translated pivot) in rop_model.json.
+std::string render_launcher_rsc(const rop_model::RopModel& d, bool simple,
+                                const std::string& wrapper, unsigned code) {
+    std::vector<std::string> lines;
+    if (simple) {
+        lines = d.simple_rsc;
+    } else {
+        lines.push_back(d.trigger_rsc);
+        for (const auto& l : d.setup_rsc) lines.push_back(l);
+        for (const auto& l : d.copy_rsc) lines.push_back(l);
+        for (const auto& l : d.pivot_rsc) lines.push_back(l);
+    }
+    std::ostringstream os;
+    for (const auto& raw : lines) {
+        std::string s = raw;
+        auto replace = [&](const std::string& ph, const std::string& val) {
+            for (size_t p = s.find(ph); p != std::string::npos; p = s.find(ph, p + val.size()))
+                s.replace(p, ph.size(), val);
+        };
+        replace("{wrapper}", wrapper);
+        replace("{code}", std::to_string(code));
+        replace("{pivot}", d.pivot_call);
+        os << "    " << s << "\n";
+    }
+    return os.str();
+}
 
 std::string lower(std::string s) { for (auto& c : s) c = (char)std::tolower((unsigned char)c); return s; }
 
@@ -2417,13 +2529,18 @@ std::string strip_directives(std::string src, std::string& model, uint32_t& org,
             if (dlow == "for") {
                 std::string m;
                 if (!(ls >> m))
-                    directive_error(lineno, d, "expected a target (580, 880 or cy23d)",
+                    directive_error(lineno, d,
+                                    "expected a model (e.g. 580, 880, cy23d, 991cnx_vf)",
                                     "preproc.directive-argument");
                 std::string canon;
-                if (!canonical_target_name(m, canon))
-                    directive_error(lineno, d,
-                                    "unknown target '" + m + "' (use 580, 880 or cy23d)",
-                                    "preproc.directive-argument");
+                if (!canonical_target_name(m, canon)) {
+                    canon = rop_model::canonical_id(m);
+                    if (canon.empty())
+                        directive_error(lineno, d,
+                                        "unknown model '" + m +
+                                            "' (add tools/rac-compiler/<model>/config.json)",
+                                        "preproc.directive-argument");
+                }
                 std::string extra;
                 if (ls >> extra)
                     directive_error(lineno, d, "only one target is allowed in a ROP source",
@@ -2702,19 +2819,19 @@ bool source_is_rop(const std::string& source) {
 RopResult build_rop(const std::string& source, const std::string& model,
                     const std::string& language, const std::string& target) {
     RopResult r;
-    r.model = (model == "880" || lower(model) == "880btg")
-                  ? "880"
-                  : (model == "cy23d" || lower(model) == "cy23d" ? "cy23d" : "580");
+    r.model = rop_canonical_model(model);
     try {
         // C-RAM-37: resolve the RAM map from --target when supplied.  Section
         // selection stays MODEL-based (580 -> cw) for shipped #for sources.
-        const Target& tg = get_target(target.empty() ? model : target);
+        // Newly discovered models fall back to their family's target.
+        const Target& tg = rop_target_for(model, target);
         std::string m = r.model;
         uint32_t org = rop_default_org(r.model);
         bool has_org = false;
         LauncherOpts lopts;
         int pad = 256;  // null buffer appended to the payload
-        const std::string selected = select_sections(source, get_target(m));
+        const std::string selected =
+            select_sections(normalize_section_headers(source), rop_target_for(m, std::string()));
         const std::string normalized = lower(language) == "wiz" ? wiz_rop_to_cwiz(selected) : selected;
         std::string body = strip_directives(normalized, m, org, has_org, lopts, pad, tg);
         r.model = m;
@@ -2739,8 +2856,9 @@ RopResult build_rop(const std::string& source, const std::string& model,
         // the chain run.  Absolute addresses emitted into the chain therefore
         // have to be based on the copy destination, not on the temporary
         // injection address.  880 common and the simple stub execute in place.
+        const auto& model_desc = rop_desc(r.model);
         const uint32_t backup = lopts.has_backup ? lopts.backup : org;
-        const uint32_t main = lopts.has_main ? lopts.main : 0xD730;
+        const uint32_t main = lopts.has_main ? lopts.main : model_desc.exec_main;
         const bool common = lopts.kind == LauncherKind::Common;
         // backup/main are copy-window addresses used by the common launcher
         // only; the simple stub executes in place and never touches them.
@@ -2750,13 +2868,12 @@ RopResult build_rop(const std::string& source, const std::string& model,
         if (common && !rop_placement_ok(main, 0, tg, &why))
             throw std::runtime_error(fmt("line 0: main %04X: %s [rop.placement-forbidden]",
                                          main, why.c_str()));
-        const bool common_580 = common && m == "580";
-        const uint32_t execution_org = common_580 ? main : (common ? backup : org);
+        const bool common_copies = common && model_desc.exec_at_main;
+        const uint32_t execution_org = common_copies ? main : (common ? backup : org);
         prog.org = execution_org;
         prog.has_org = true;
         Db db;
-        db.model = rop_db_model(r.model);
-        db.load(db.model == "880" ? ROP_DB_880 : ROP_DB_580);
+        load_model_db(db, r.model);
         Emitter em(db);
         em.data_home = common ? backup : org;
         em.pad_size = pad;
@@ -2785,10 +2902,12 @@ RopResult build_rop(const std::string& source, const std::string& model,
         const uint32_t code = length == 1 ? 1u : (length == 2 ? 2u : 3u);
         const uint32_t copy_len = (code << 8) | 0xFEu;
 
-        // The launcher gadgets are taken from the gadget database as well, so
-        // that no ROM address is hard coded in the compiler.  The simple stub
-        // keeps its historical bytes: for the 880 the database does not know
-        // these two gadgets, so the old addresses are used as a fallback.
+        // Every launcher address comes from the model descriptor or from the
+        // model's gadget database.  The canonical 880 common launcher is
+        //   FD 26 | backup - 2 | <translated `mov sp,er14; pop er14; pop pc`>
+        // where the last word is `model_desc.pivot_addr` (880: 0x275C0, found
+        // by disassembly signature in every other model).  The 580 family uses
+        // the longer community "launcher chung" with role-based gadgets.
         std::string missing_gadget;
         auto launcher_gadget = [&](const char* name, uint32_t fallback) -> uint32_t {
             const uint32_t a = db.find_gadget(name);
@@ -2803,28 +2922,16 @@ RopResult build_rop(const std::string& source, const std::string& model,
         };
 
         if (lopts.kind == LauncherKind::Common) {
-            if (r.model == "880") {
-                // 880 common launcher: FD 26 | 2E E3 | C0 75 32 30
-                // (C0 75 32 30 = segment-2 call of the 880 sp gadget).
-                r.launcher.push_back(0xFD);
-                r.launcher.push_back(0x26);
-                emit16(r.launcher, (backup - 2) & 0xFFFF);   // 2E E3
-                r.launcher.push_back(0xC0);
-                r.launcher.push_back(0x75);
-                r.launcher.push_back(0x32);
-                r.launcher.push_back(0x30);
+            for (uint8_t b : model_desc.trigger) r.launcher.push_back(b);
+            if (!model_desc.exec_at_main) {
+                // 880 family: in-place chain, the only gadget word is the
+                // translated pivot (segment byte comes from emit_gadget).
+                emit16(r.launcher, (backup - 2) & 0xFFFF);
+                emit_gadget(r.launcher, model_desc.pivot_addr);
             } else {
-                // The 580 "launcher chung", byte for byte the one from the
-                // community guide (section 3.1):
-                //
-                //   FD 24 30 30 | DA 7B 31 30 | FE <code> | <src> | <dst> |
-                //   <dst-2> | 32 89 31 30 | 30 30 | 74 1F 32 48
-                //
-                // "pop qr0" loads the copy length, the backup address, the
-                // execution address and the jump target; the copy gadget then
-                // moves the payload from the backup area to the execution area
-                // and the last word branches into it.
-                emit_gadget(r.launcher, 0x024FD);                  // trigger
+                // 580 "launcher chung", byte for byte the community guide:
+                //   FD 24 30 30 | pop qr0 | FE <code> | <src> | <dst> |
+                //   <dst-2> | memcpy_indr | 30 30 | sp=er6,pop er8 (branch).
                 emit_gadget(r.launcher, launcher_gadget("pop qr0", 0));
                 r.launcher.push_back(0xFE);                       // length marker
                 r.launcher.push_back((uint8_t)(code & 0xFF));     // 01/02/03
@@ -2841,21 +2948,16 @@ RopResult build_rop(const std::string& source, const std::string& model,
                              std::to_string(copy_len) + " bytes, payload is " +
                              std::to_string(r.bytes.size()) + " bytes)\n";
             }
-            r.log += "  # launcher (" + std::string(r.model == "880" ? "880 common" : "580 common") +
-                     ") " + std::to_string(r.launcher.size()) + " bytes\n";
+            r.log += "  # launcher (" + model_desc.family + " common) " +
+                     std::to_string(r.launcher.size()) + " bytes\n";
         } else {
-            // Simple 10-byte stub: pop er14 / payload-2 / sp = er14, pop er14.
-            //
-            // This is the launcher from the community notes: "78 5C 31 30
-            // [payload - 2] 60 0D 32 30".  The gadgets come from the gadget
-            // database of the model, so the 580 uses 0x15C78 / 0x20D60 and the
-            // 880 uses its own 0x1086C / 0x29852.
-            const uint32_t pop_er14 = r.model == "880"
-                                          ? launcher_gadget("pop er14", 0x1086Cu)
-                                          : launcher_gadget("pop er14", 0x15C78u);
-            const uint32_t set_sp = r.model == "880"
-                                        ? launcher_gadget("sp = er14,pop er14", 0x29852u)
-                                        : launcher_gadget("sp = er14,pop er14", 0x20D60u);
+            // Simple stub: pop er14 / payload-2 / sp = er14, pop er14.  The
+            // gadget names are resolved from the model DB; the family fallbacks
+            // are the documented community addresses for the two known shapes.
+            const bool m880 = model_desc.family == "880";
+            const uint32_t pop_er14 = launcher_gadget("pop er14", m880 ? 0x1086Cu : 0x15C78u);
+            const uint32_t set_sp = launcher_gadget("sp = er14,pop er14",
+                                                    m880 ? 0x29852u : 0x20D60u);
             emit_gadget(r.launcher, pop_er14);
             emit16(r.launcher, (r.base >= 2 ? r.base - 2 : r.base) & 0xFFFF);
             emit_gadget(r.launcher, set_sp);
@@ -3136,11 +3238,11 @@ struct RacGenerator {
             return true;
         }
         if (key == "screen_del" || key == "screen_clear" || key == "cls") {
-            line(model == "880" ? "buffer_clear.ca54" : "buffer_clear");
+            line(rop_is_880(model) ? "buffer_clear.ca54" : "buffer_clear");
             return true;
         }
         if (key == "render" || key == "flush" || key == "flip") {
-            line(model == "880" ? "render.ca54" : "render.ddd4");
+            line(rop_is_880(model) ? "render.ca54" : "render.ddd4");
             return true;
         }
         if (key == "print" || key == "print_line") {
@@ -3639,26 +3741,10 @@ struct RacGenerator {
             for (const auto& s : custom_launcher->body) stmt(s);
             return out.str();
         }
-        if (model == "880") {
-            out << "    hex fd 26\n";
-            out << "    eval(pr_backup(main) - 2)\n";
-            out << "    call 3275C0\n";
-            return out.str();
-        }
-        if (simple_launcher) {
-            out << "    pop er14\n";
-            out << "    eval(pr_org(main) - 2)\n";
-            out << "    sp = er14, pop er14\n";
-            return out.str();
-        }
-        out << "    hex fd 24 30 30\n";
-        out << "    setlr\n";
-        out << "    setsfr\n";
-        out << "    xr0 = pr_org(main), pr_backup(main)\n";
-        out << "    call " << rac_memcpy_wrapper(model) << "\n";
-        out << "    hex fe 0" << code << "\n";
-        out << "    er14 = eval(pr_org(main) - 2)\n";
-        out << "    sp = er14, pop er14\n";
+        // Historical quirk: the 880 emitter ignores `#launcher simple` and
+        // always emits the 8-byte common stub.  Keep that byte-for-byte.
+        out << render_launcher_rsc(rop_desc(model), simple_launcher && model != "880",
+                                    rac_memcpy_wrapper(model), code);
         return out.str();
     }
 };
@@ -3703,7 +3789,7 @@ std::string lowercase_ascii(std::string s) {
 // "emit `call <address>` instead".
 std::string rac_mnemonic(const std::string& gadget, const std::string& model) {
     const std::string k = lowercase_ascii(gadget);
-    const bool m880 = model == "880";
+    const bool m880 = rop_is_880(model);
     if (k == "render" || k == "render.ddd4" || k == "render.ca54")
         return m880 ? "render.ca54" : "render.ddd4";
     if (k.rfind("buffer_clear", 0) == 0 || k == "screen_del" || k == "cls")
@@ -3844,28 +3930,9 @@ std::string rop_to_rsc(const RopResult& rop, std::string& error) {
     const size_t payload = rop.bytes.size();
     const unsigned code = payload <= 0x1FE ? 1u : (payload <= 0x2FE ? 2u : 3u);
     s << "\n@section.launcher at 0x" << rsc_hex4(rop.launcher_base) << "\n\n";
-    if (rop.model == "880") {
-        // The 880 payload executes in place, so the common launcher is the
-        // historical 8-byte stub: trigger, backup - 2, sp gadget.
-        s << "    hex fd 26\n";
-        s << "    eval(pr_backup(main) - 2)\n";
-        s << "    call 3275C0\n";
-        return s.str();
-    }
-    if (rop.launcher_simple) {
-        s << "    pop er14\n";
-        s << "    eval(pr_org(main) - 2)\n";
-        s << "    sp = er14, pop er14\n";
-        return s.str();
-    }
-    s << "    hex fd 24 30 30\n";
-    s << "    setlr\n";
-    s << "    setsfr\n";
-    s << "    xr0 = pr_org(main), pr_backup(main)\n";
-    s << "    call " << rac_memcpy_wrapper(rop.model) << "\n";
-    s << "    hex fe 0" << code << "\n";
-    s << "    er14 = eval(pr_org(main) - 2)\n";
-    s << "    sp = er14, pop er14\n";
+    s << render_launcher_rsc(rop_desc(rop.model),
+                             rop.launcher_simple && rop.model != "880",
+                             rac_memcpy_wrapper(rop.model), code);
     return s.str();
 }
 
@@ -4157,8 +4224,9 @@ std::string generate_rsc_impl(const std::string& selected, const std::string& m,
         return std::string();
     }
     if (prog.model.empty()) prog.model = m;
+    const auto& model_desc = rop_desc(m);
     const uint32_t backup = lopts.has_backup ? lopts.backup : org;
-    const uint32_t main = lopts.has_main ? lopts.main : 0xD730u;
+    const uint32_t main = lopts.has_main ? lopts.main : model_desc.exec_main;
     const bool common = lopts.kind == LauncherKind::Common;
     if (common) {  // backup/main are common-launcher copy-window addresses only
         std::string why;
@@ -4169,15 +4237,14 @@ std::string generate_rsc_impl(const std::string& selected, const std::string& m,
             return std::string();
         }
     }
-    // CY-23D shares the 580 common-launcher pattern (copy E9D4 -> D730 via
-    // the BL-memcpy wrapper, then pivot), so both use `main` for execution.
-    const uint32_t exec = (common && !rop_is_880(m)) ? main : (common ? backup : org);
+    // Families that copy the payload (580 and its siblings, incl. CY-23D)
+    // execute at `main`; 880-family models execute the injected copy in place.
+    const uint32_t exec = (common && model_desc.exec_at_main) ? main : (common ? backup : org);
     prog.org = exec;
     prog.has_org = true;
 
     Db db;
-    db.model = rop_db_model(m);
-    db.load(db.model == "880" ? ROP_DB_880 : ROP_DB_580);
+    load_model_db(db, m);
     RacGenerator gen(prog, db);
     gen.model = m;
     gen.main_org = exec;
@@ -4202,10 +4269,7 @@ static std::string make_rsc(const std::string& source, const std::string& model,
                             const std::string& language, unsigned copy_code,
                             std::string& error, const Target& tg) {
     error.clear();
-    const std::string m = (model == "880" || lower(model) == "880btg")
-                              ? "880"
-                              : ((model == "cy23d" || lower(model) == "cy23d") ? "cy23d"
-                                                                               : "580");
+    const std::string m = rop_canonical_model(model);
     // Direct RSC/RAC IDE mode supplies a complete RAC source file. Preserve
     // its sections and addresses verbatim instead of sending @section syntax
     // through the CWiz parser.
@@ -4213,7 +4277,8 @@ static std::string make_rsc(const std::string& source, const std::string& model,
         return source;
     std::string selected;
     try {
-        selected = select_sections(source, get_target(m));
+        selected =
+            select_sections(normalize_section_headers(source), rop_target_for(m, std::string()));
     } catch (const std::exception& e) {
         error = e.what();
         return std::string();
@@ -4276,19 +4341,15 @@ static std::string make_rsc(const std::string& source, const std::string& model,
 std::string rop_source_to_rsc(const std::string& source, const std::string& model,
                              const std::string& language, std::string& error,
                              const std::string& target) {
-    return make_rsc(source, model, language, 1, error,
-                    get_target(target.empty() ? model : target));
+    return make_rsc(source, model, language, 1, error, rop_target_for(model, target));
 }
 
 RacRopResult build_rop_rac(const std::string& source, const std::string& model,
                            const std::string& language, const std::string& rsc_path,
                            const std::string& rac_path, const std::string& target) {
     RacRopResult rr;
-    const std::string m = (model == "880" || lower(model) == "880btg")
-                              ? "880"
-                              : ((model == "cy23d" || lower(model) == "cy23d") ? "cy23d"
-                                                                               : "580");
-    const Target& tg = get_target(target.empty() ? model : target);
+    const std::string m = rop_canonical_model(model);
+    const Target& tg = rop_target_for(model, target);
     const std::string chosen = rac_path.empty() ? default_rac_path() : rac_path;
     rr.rac_path = chosen;
     if (!rac_available(chosen)) {
