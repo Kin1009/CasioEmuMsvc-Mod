@@ -704,6 +704,10 @@ namespace casioctl {
 				parsed.command = "key.list";
 				return true;
 			}
+			if (action == "events" && tokens.size() == 2) {
+				parsed.command = "key.events";
+				return true;
+			}
 			if (action == "press" || action == "release") {
 				if (tokens.size() < 3) {
 					error = "usage: key " + action + " <name|code>";

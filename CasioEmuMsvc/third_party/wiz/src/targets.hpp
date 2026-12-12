@@ -26,11 +26,53 @@ struct Target {
     int row_off = 0;       // VRAM row of user y=0 (cw: 1)
     // Inclusive RAM holes which the global allocator must not occupy.
     std::vector<std::pair<int, int>> reserved_ram;
+    // Disjoint inclusive windows the bump allocator may use. Empty means the
+    // legacy single window var_base..var_limit. Multiple windows let a target
+    // skip a reserved window (e.g. cwapp's E9D4-ED89 stack/injection area)
+    // without losing the RAM on either side of it.
+    std::vector<std::pair<int, int>> alloc_windows;
 };
+
+// C-RAM-44 / BRIEF Requirement C: immutable single-address hardware registers.
+// Their addresses are fixed by hardware and must never be claimed by an
+// allocator, #preserve window, ROP variable or relocation path.  F0C3's NAME is
+// still OPEN (boss decision O-C10: DCL "RTCWEEK" vs prelude "DAY"); the ADDRESS
+// is immutable either way.  The naming conflict / emulator MMU overlap remain
+// documentation + risk-register items only — no rename or emulator change here.
+inline constexpr int kImmutableSfr0C3 = 0xF0C3;
+inline constexpr int kImmutableSfr0D1 = 0xF0D1;
+inline constexpr int kImmutableSfrF310 = 0xF310;
+inline constexpr int kImmutableSingletons[3] = {
+    kImmutableSfr0C3, kImmutableSfr0D1, kImmutableSfrF310};
+
+// True when [addr, addr + bytes - 1] covers any immutable singleton.
+inline bool overlaps_immutable_sfr(int addr, int bytes) {
+    if (bytes <= 0) return false;
+    const int end = addr + bytes - 1;
+    for (int imm : kImmutableSingletons)
+        if (addr <= imm && end >= imm) return true;
+    return false;
+}
 
 extern const Target TARGET_CWII;
 extern const Target TARGET_CW;
 extern const Target TARGET_CWAPP;
+extern const Target TARGET_CWAPP_CWII;
+// cwreloc1: origin-0 image relocated into bank 1 (CY-23D cwapps). Derived
+// from cwreloc; only the ROM data segment differs, so `_rpeek` emits DSRI #1.
+extern const Target TARGET_CWRELOC1;
+// cy23d: the CY-23D hardware (same nX-U16/100 RAM/constraints as `cw`, but
+// bank 1 for relocated ROM data, like cwreloc1).  Used for `#rop` sources that
+// target the CY-23D firmware; its RAC model directory is `cy23d/`.
+extern const Target TARGET_CY23D;
+
+// cwapp firmware stack / ROP-injection scratch window (inclusive).
+// This is live stack at runtime, so ROP tooling must not overwrite it. It is
+// deliberately NOT in TARGET_CWAPP.reserved_ram: the cwapp global+heap window
+// ends at 0xEDE0, and excluding E9D4-ED89 from global allocation leaves no
+// room for the 162-byte preserve block or the heap (verified by wiztests).
+constexpr int kCwappStackInjectLo = 0xE9D4;
+constexpr int kCwappStackInjectHi = 0xED7F;
 
 extern const std::string DEFAULT_TARGET;
 

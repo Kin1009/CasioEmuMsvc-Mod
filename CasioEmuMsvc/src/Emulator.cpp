@@ -11,6 +11,7 @@
 #include "Gui/Shell/SessionHost.h"
 #endif
 #include <SDL.h>
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -1353,6 +1354,31 @@ namespace casioemu {
 		SDL_RenderSetViewport(renderer, nullptr);
 		SDL_RenderSetClipRect(renderer, nullptr);
 		SDL_RenderSetScale(renderer, 1.0f, 1.0f);
+#if defined(__EMSCRIPTEN__) || defined(CASIOEMU_WEB)
+		/* The single-window desktop shell presents this composite texture in
+		   its Calculator tab. The web build has no ImGui shell (no_dbg=1), so
+		   put the face straight on the canvas instead of leaving it blank. */
+		{
+			extern float g_web_face_zoom;
+			int win_w = 0, win_h = 0;
+			SDL_GetWindowSize(window, &win_w, &win_h);
+			if (win_w > 0 && win_h > 0 && composite_texture) {
+				const double scale = std::min(double(win_w) / tex_w, double(win_h) / tex_h) * g_web_face_zoom;
+				SDL_Rect dst{};
+				dst.w = std::max(1, int(tex_w * scale));
+				dst.h = std::max(1, int(tex_h * scale));
+				dst.x = (win_w - dst.w) / 2;
+				dst.y = (win_h - dst.h) / 2;
+				/* UIEvent maps pointer positions from this rectangle into model
+				   coordinates. The desktop shell normally sets it; here we own
+				   the whole canvas, so it is the face rectangle we just drew. */
+				emu_rect = dst;
+				SDL_SetRenderDrawColor(renderer, 18, 20, 22, 255);
+				SDL_RenderClear(renderer);
+				SDL_RenderCopy(renderer, composite_texture, nullptr, &dst);
+			}
+		}
+#endif
 		return;
 #else
 		// std::lock_guard<decltype(access_mx)> access_lock(access_mx);

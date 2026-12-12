@@ -327,6 +327,7 @@ if(CASIOEMU_WEB)
         ${MAIN_SOURCES_EXT}
         ${MAIN_SOURCES_EXT_CAM}
         ${SOURCE_DIR}/Gui/Hooks.cpp
+        ${SOURCE_DIR}/Ctl/CtlServer.cpp
         ${MAIN_SOURCES_PERIPHERAL}
         ${MAIN_SOURCES_WEB}
     )
@@ -970,7 +971,7 @@ if(CASIOEMU_WEB)
             -sEXIT_RUNTIME=0
             -sFORCE_FILESYSTEM=1
             "SHELL:-sEXPORTED_RUNTIME_METHODS=['FS','IDBFS','ccall','cwrap','UTF8ToString']"
-            "SHELL:-sEXPORTED_FUNCTIONS=['_main','_casioemu_web_start','_casioemu_web_stop','_casioemu_web_pause','_casioemu_web_reset','_casioemu_web_resize','_casioemu_web_syncfs']"
+            "SHELL:-sEXPORTED_FUNCTIONS=['_main','_casioemu_web_start','_casioemu_web_stop','_casioemu_web_pause','_casioemu_web_reset','_casioemu_web_resize','_casioemu_web_syncfs','_casioemu_web_set_zoom']"
             --shell-file
             "${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html"
             "SHELL:--preload-file ${CMAKE_CURRENT_SOURCE_DIR}/locales@/locales"

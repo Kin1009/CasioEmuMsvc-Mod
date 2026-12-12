@@ -18,7 +18,7 @@
 // ---------------------------------------------------------------------------
 
 namespace casioemu::wizui {
-enum class BuildMode { None, Rom, Cwapp, Rop };
+enum class BuildMode { None, Rom, Cwapp, Rop, Patched };
 struct BuildSummary {
 	BuildMode mode = BuildMode::None;
 	bool ready = false;

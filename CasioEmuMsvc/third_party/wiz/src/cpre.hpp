@@ -44,12 +44,21 @@ struct CwizPreprocessInfo {
     // the legacy bare `#cwapp` form.
     bool cwapp_extra = false;
     int cwapp_slot = 0;
+    // `#cwapp-replace SLOT` (after #cwapp).  When non-zero the app replaces the
+    // built-in app in that stock menu slot instead of appending a new mode.
+    int cwapp_replace_slot = 0;
     std::string cwapp_text;
     std::string cwapp_icon;
     std::string cwapp_icon_selected;
     // Repeatable `#preserve <addr> <len>` ranges for the cwapp target.
+    // `#patch <token>`: relocation target (cwreloc1) and/or the F4xx flag.
+    std::string patch_target;
+    bool patch_add_f4_table = false;
     std::vector<PreserveRange> preserve;
 };
+
+// Metadata-only pass used by the driver to select the build target.
+std::string cwiz_patch_target(const std::string& src, const std::string& file);
 
 // Preprocess `src` (which came from file `file`) for target `target` (an internal
 // target name such as "cw", "cwii" or "cwapp"). Throws CwizError on a bad directive.

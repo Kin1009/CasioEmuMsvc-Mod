@@ -202,7 +202,9 @@ RomPatchReport patch_rom(std::vector<uint8_t> rom, const std::string& source,
         return out;
     }
 
-    if (br.cwapp_extra) {
+    // #cwapp-replace is a slot replacement, not an appended mode: use the
+    // legacy patch path even when the source used the extra #cwapp form.
+    if (br.cwapp_extra && br.cwapp_replace_slot == 0) {
         CwappLinkResult lr = build_cwapp_single(source_name, rom, force);
         for (const std::string& warning : lr.warnings) out.warnings.push_back(warning);
         if (!lr.ok) {
@@ -225,7 +227,8 @@ RomPatchReport patch_rom(std::vector<uint8_t> rom, const std::string& source,
 
     if (!validate_rom(out, rom, allow_hook_mismatch)) return out;
 
-    if (slot <= 0) slot = br.slot;
+    if (slot <= 0)
+        slot = br.cwapp_replace_slot > 0 ? br.cwapp_replace_slot : br.slot;
     out.slot = slot;
     if (!(1 <= slot && slot <= kMenuSlots)) {
         out.error = slot_error(slot);
@@ -240,13 +243,14 @@ RomPatchReport patch_rom_image(std::vector<uint8_t> rom, const BuildResult& imag
     RomPatchReport out;
     out.slot = slot;
 
-    if (image.cwapp_extra) {
+    if (image.cwapp_extra && image.cwapp_replace_slot == 0) {
         out.error = "the extra #cwapp form needs its source file; use the .cwapplink builder";
         return out;
     }
     if (!validate_rom(out, rom, allow_hook_mismatch)) return out;
 
-    if (slot <= 0) slot = image.slot;
+    if (slot <= 0)
+        slot = image.cwapp_replace_slot > 0 ? image.cwapp_replace_slot : image.slot;
     out.slot = slot;
     if (!(1 <= slot && slot <= kMenuSlots)) {
         out.error = slot_error(slot);

@@ -525,7 +525,7 @@ static std::vector<std::string> split_quoted_args(const std::string& text, std::
 // ---------------------------------------------------------------- preprocessor
 class Pre {
 public:
-    explicit Pre(const std::string& target) {
+    explicit Pre(const std::string& target) : target_(target) {
         macros["__CWIZ__"] = Macro{false, {}, "1"};
         if (target == "cw" || target == "cwapp") macros["__CW__"] = Macro{false, {}, "1"};
         else macros["__CWII__"] = Macro{false, {}, "1"};
@@ -544,9 +544,12 @@ public:
         org_ = 0;
         app_extra_ = false;
         app_slot_ = 0;
+        app_replace_slot_ = 0;
         app_text_.clear();
         app_icon_.clear();
         app_icon_sel_.clear();
+        patch_target_.clear();
+        patch_add_f4_table_ = false;
         active_stack.push_back(Frame{true, true, true, false});
         emit_lines(src, file);
         if (active_stack.size() != 1)
@@ -563,9 +566,12 @@ public:
     std::string binary_path() const { return binary_path_; }
     bool cwapp_extra() const { return app_extra_; }
     int cwapp_slot() const { return app_slot_; }
+    int cwapp_replace_slot() const { return app_replace_slot_; }
     std::string cwapp_text() const { return app_text_; }
     std::string cwapp_icon() const { return app_icon_; }
     std::string cwapp_icon_selected() const { return app_icon_sel_; }
+    std::string patch_target() const { return patch_target_; }
+    bool patch_add_f4_table() const { return patch_add_f4_table_; }
     const std::vector<PreserveRange>& preserve() const { return preserve_; }
 
 private:
@@ -582,8 +588,11 @@ private:
     std::set<std::string> once_files;
     std::vector<std::string> include_stack;
     std::string root_file;
+    std::string target_;
     bool in_block = false;  // inside a /* ... */ comment
     bool has_cwapp_ = false;
+    std::string patch_target_;
+    bool patch_add_f4_table_ = false;
     std::vector<PreserveRange> preserve_;
     int slot_ = 2;
     bool slot_seen_ = false;
@@ -592,6 +601,7 @@ private:
     std::string binary_path_ = "";
     bool app_extra_ = false;
     int app_slot_ = 0;
+    int app_replace_slot_ = 0;
     std::string app_text_, app_icon_, app_icon_sel_;
     int file_line = 0;
     int line_offset_ = 0;          // #line: reported = physical + offset
@@ -652,6 +662,32 @@ private:
         std::string rest = strip_comment(strip(t.substr(i)));
 
         if (name.empty()) {  // a lone '#'
+            push_out("", file, line);
+            return;
+        }
+
+        // `#cwapp-replace N` is spelled with a hyphen, which ident_char() does
+        // not accept, so the generic directive parser above sees name "cwapp"
+        // and rest "-replace N".  Handle it before the #cwapp branch.
+        if (name == "cwapp" && rest.rfind("-replace", 0) == 0 &&
+            (rest.size() == 8 || std::isspace((unsigned char)rest[8]))) {
+            if (!has_cwapp_)
+                throw CwizError("#cwapp-replace must come after #cwapp", line, 0,
+                                "write '#cwapp <slot> \"Name\"' then '#cwapp-replace <slot>'",
+                                "preproc.directive-order");
+            unsigned long n = 0;
+            std::string err;
+            if (!parse_directive_number(strip(rest.substr(8)), n, err) || n < 1 || n > 24)
+                throw CwizError("#cwapp-replace: " +
+                                    (err.empty() ? std::string("expected a slot number 1..24")
+                                                 : err),
+                                line, 0, "write '#cwapp-replace 2'",
+                                "preproc.directive-argument");
+            if (!app_extra_)
+                throw CwizError("#cwapp-replace needs the '#cwapp <slot> \"Name\"' form", line, 0,
+                                "the legacy '#cwapp' plus '#slot n' already replaces a menu slot",
+                                "preproc.directive-conflict");
+            app_replace_slot_ = (int)n;
             push_out("", file, line);
             return;
         }
@@ -807,11 +843,13 @@ private:
             return;
         }
         if (name == "cwapp") {
-            // `#cwapp` only valid after `#for 580` (the app flavour of the 580).
-            if (prev_target_for.find("580") == std::string::npos) {
-                throw CwizError("#cwapp requires #for 580 before it (found: #for " +
+            // `#cwapp` valid after `#for 580` or `#for 880`/`cwapp_cwii` (880 CWII port).
+            bool is580 = prev_target_for.find("580") != std::string::npos;
+            bool is880 = prev_target_for.find("880") != std::string::npos || prev_target_for.find("cwapp_cwii") != std::string::npos;
+            if (!is580 && !is880) {
+                throw CwizError("#cwapp requires #for 580 or #for 880/cwapp_cwii before it (found: #for " +
                                     prev_target_for + ")",
-                                line, 0, "add '#for 580' before '#cwapp'",
+                                line, 0, "add '#for 580' or '#for 880' before '#cwapp'",
                                 "preproc.directive-order");
             }
             has_cwapp_ = true;
@@ -872,7 +910,34 @@ private:
                                     "put the menu name between the slot and the icon paths",
                                     "preproc.directive-argument");
             }
-            push_out("for cwapp", file, line);
+            push_out(patch_target_.empty() ? "for cwapp" : "for cw", file, line);
+            return;
+        }
+        if (name == "patch") {
+            std::string terr;
+            std::vector<std::string> toks = split_quoted_args(strip(rest), terr);
+            if (!terr.empty() || toks.empty())
+                throw CwizError("#patch needs at least one token: cwreloc1 or addf4table",
+                                line, 0, "write '#patch cwreloc1' or '#patch addf4table'",
+                                "preproc.directive-argument");
+            for (const std::string& tok : toks) {
+                std::string target;
+                if (canonical_patch_target(tok, target)) {
+                    if (!patch_target_.empty() && patch_target_ != target)
+                        throw CwizError("#patch names two different targets ('" +
+                                            patch_target_ + "' and '" + target + "')", line, 0,
+                                        "keep a single relocation target per source",
+                                        "preproc.directive-conflict");
+                    patch_target_ = target;
+                } else if (is_patch_flag(tok)) {
+                    patch_add_f4_table_ = true;
+                } else {
+                    throw CwizError("#patch: unknown token '" + tok + "'", line, 0,
+                                    "use 'cwreloc1' or 'addf4table'",
+                                    "preproc.directive-argument");
+                }
+            }
+            push_out("", file, line);
             return;
         }
         if (name == "org") {
@@ -953,6 +1018,13 @@ private:
             push_out(list, file, line);
             return;
         }
+        if (name == "avoidmem") {
+            // The allocator needs the target RAM window to validate the range,
+            // so it parses this directive itself (see cwiz.cpp).  Keep the line
+            // in the output: -E and diagnostic line numbers stay unchanged.
+            push_out(t, file, line);
+            return;
+        }
         if (name == "preserve") {
             if (!has_cwapp_)
                 throw CwizError("#preserve is only available after #cwapp", line, 0,
@@ -980,9 +1052,9 @@ private:
         if (name == "slot") {
             // `#slot n` - choose the fx-580VN X menu slot (1..12) that the
             // compiler patches.  Only meaningful in a legacy #cwapp section.
-            if (!has_cwapp_)
-                throw CwizError("#slot is only available after #cwapp", line, 0,
-                                "move '#slot n' below the '#cwapp' line",
+            if (!has_cwapp_ && patch_target_.empty())
+                throw CwizError("#slot is only available after #cwapp or #patch", line, 0,
+                                "move '#slot n' below '#cwapp' or '#patch <target>'",
                                 "preproc.directive-order");
             if (app_extra_)
                 throw CwizError("#slot is not used with '#cwapp <slot> <text> <image> [<selected>]'",
@@ -1005,6 +1077,11 @@ private:
             return;
         }
         {
+            if (is_cwapplink_directive(name))
+                throw CwizError("#" + name + " belongs in a .cwapplink project file, not in a " +
+                                    "CWiz source",
+                                line, 0, "move the directive to the .cwapplink manifest",
+                                "preproc.directive-context");
             const DirectiveInfo* info = find_directive(name);
             if (info && info->context == DirectiveContext::Rop)
                 throw CwizError("#" + name + " is only available in a #rop source", line, 0,
@@ -1531,11 +1608,18 @@ CwizPreprocessInfo preprocess_cwiz_info(const std::string& src, const std::strin
     info.binary_path = pre.binary_path();
     info.cwapp_extra = pre.cwapp_extra();
     info.cwapp_slot = pre.cwapp_slot();
+    info.cwapp_replace_slot = pre.cwapp_replace_slot();
     info.cwapp_text = pre.cwapp_text();
     info.cwapp_icon = pre.cwapp_icon();
     info.cwapp_icon_selected = pre.cwapp_icon_selected();
+    info.patch_target = pre.patch_target();
+    info.patch_add_f4_table = pre.patch_add_f4_table();
     info.preserve = pre.preserve();
     return info;
+}
+
+std::string cwiz_patch_target(const std::string& src, const std::string& file) {
+    return preprocess_cwiz_info(src, file, "cw").patch_target;
 }
 
 std::string preprocess_cwiz(const std::string& src, const std::string& file,

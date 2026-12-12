@@ -42,6 +42,28 @@ namespace casioctl {
 		constexpr uint32_t kMaxDisasm = 4096;
 		constexpr uint32_t kMaxBreakpointRange = 256;
 
+		struct KeyEventEntry {
+			uint64_t sequence;
+			int ki;
+			int ko;
+			bool pressed;
+			std::string source;
+		};
+
+		std::vector<KeyEventEntry>& KeyEvents() {
+			static std::vector<KeyEventEntry> events;
+			return events;
+		}
+
+		uint64_t& KeyEventSequence() {
+			static uint64_t sequence = 0;
+			return sequence;
+		}
+
+		void LogKeyEvent(int ki, int ko, bool pressed, const char* source) {
+			KeyEvents().push_back({++KeyEventSequence(), ki, ko, pressed, source});
+		}
+
 		PluginApi* Api() {
 			return g_pluginapi;
 		}
@@ -469,7 +491,7 @@ namespace casioctl {
 				"read", "write", "read-code", "read-rom", "write-rom", "write-code", "disasm",
 				"bp.set", "bp.clear", "bp.clearall", "bp.list", "bp.hits",
 				"bp.mem.set", "bp.mem.clear", "bp.mem.clearall",
-				"key.press", "key.release", "key.hold", "key.releaseall", "key.matrix", "key.list",
+				"key.press", "key.release", "key.hold", "key.releaseall", "key.matrix", "key.list", "key.events",
 				"inject", "screenshot", "snapshot.list", "snapshot.save", "snapshot.load",
 				"snapshot.delete", "snapshot.export", "snapshot.import",
 				"watch.list", "watch.set", "watch.delete", "watch.clearall",
@@ -924,19 +946,38 @@ namespace casioctl {
 			int row = 0, col = 0;
 			if (ArchKeyFromCode(emulator, key.code, row, col)) {
 				if (command == "key.press") {
-					// A plain press is a COMPLETE tap: the plugin's raw matrix
-					// bridge presses and releases the key after enough run slices
-					// for the OS scanner. No held level can be left stuck, so
-					// repeated presses never become no-ops.
-					emulator.ArchTapKey(row, col);
+					// A plain press is a COMPLETE tap. A 50 ms down/up edge is
+					// long enough for the OS scanner but below CY-23D's repeat
+					// threshold, which otherwise turns one press into many.
+					LogKeyEvent(row, col, true, "tap-down");
+					emulator.ArchSetHeldKey(row, col, true);
+					outcome.schedule_release = true;
+					outcome.release_arch = true;
+					outcome.release_row = row;
+					outcome.release_col = col;
+					outcome.release_delay_ms = 10;
+					LogKeyEvent(row, col, false, "tap-up.scheduled");
 				} else {
 					// Explicit release only clears an arch held level (e.g. one
 					// left by key.hold); the idempotence guard makes this safe.
+					LogKeyEvent(row, col, false, "release");
 					emulator.ArchSetHeldKey(row, col, false);
 				}
 			}
-			else
+			else {
+				const int ki = key.code & 0x0f;
+				const int ko = (key.code >> 4) & 0x0f;
+				LogKeyEvent(ki, ko, command == "key.press", "code");
 				RequireKeyboard().PressCode(key.code, command == "key.press");
+				if (command == "key.press") {
+					// Complete the tap: leaving the code held lets CY-23D
+					// firmware auto-repeat it into many digits, while
+					// fx-580VN X emits exactly one input.
+					outcome.schedule_release = true;
+					outcome.release_code = key.code;
+					outcome.release_delay_ms = 10;
+				}
+			}
 			outcome.result = KeyToJson(emulator, key);
 			outcome.result["pressed"] = command == "key.press";
 			return outcome;
@@ -947,6 +988,7 @@ namespace casioctl {
 			const uint32_t delay = static_cast<uint32_t>(ArgUInt(arguments, "ms", false, 120, 60000));
 			int row = 0, col = 0;
 			if (ArchKeyFromCode(emulator, key.code, row, col)) {
+				LogKeyEvent(row, col, true, "hold-down");
 				emulator.ArchSetHeldKey(row, col, true);
 				// The scheduled release must go back through the SAME arch API,
 				// otherwise the host idempotence set stays populated forever.
@@ -954,8 +996,10 @@ namespace casioctl {
 				outcome.release_row = row;
 				outcome.release_col = col;
 			}
-			else
+			else {
+				LogKeyEvent(key.code & 0x0f, (key.code >> 4) & 0x0f, true, "hold-code");
 				RequireKeyboard().PressCode(key.code, true);
+			}
 			outcome.result = KeyToJson(emulator, key);
 			outcome.result["hold_ms"] = delay;
 			outcome.schedule_release = true;
@@ -965,6 +1009,7 @@ namespace casioctl {
 		}
 
 		if (command == "key.releaseall") {
+			KeyboardGateResetAll();
 			if (emulator.HasArchitectureCore())
 				emulator.ArchReleaseAllHeldKeys();
 			else
@@ -981,6 +1026,7 @@ namespace casioctl {
 			const std::string action = Lower(ArgString(arguments, "action", "press"));
 			if (action != "press" && action != "release")
 				throw CommandError("bad-args", "action must be 'press' or 'release'");
+			LogKeyEvent(static_cast<int>(ki), static_cast<int>(ko), action == "press", "matrix");
 			if (emulator.HasArchitectureCore()) {
 				// key.list reports ki=column, ko=row; the core API takes (row, col).
 				// A matrix command is a complete tap, matching the plugin's
@@ -1013,6 +1059,33 @@ namespace casioctl {
 			}
 			Json result = Json::Object();
 			result["keys"] = std::move(keys);
+			outcome.result = std::move(result);
+			return outcome;
+		}
+
+		if (command == "key.events") {
+			Json events = Json::Array();
+			for (const auto& event : KeyEvents()) {
+				Json entry = Json::Object();
+				entry["seq"] = static_cast<int>(event.sequence);
+				entry["ki"] = event.ki;
+				entry["ko"] = event.ko;
+				entry["pressed"] = event.pressed;
+				entry["source"] = event.source;
+				events.Push(std::move(entry));
+			}
+			for (const auto& event : GlobalKeyboardEvents()) {
+				Json entry = Json::Object();
+				entry["seq"] = static_cast<int>(event.sequence);
+				entry["ki"] = event.ki;
+				entry["ko"] = event.ko;
+				entry["pressed"] = event.pressed;
+				entry["source"] = event.source;
+				events.Push(std::move(entry));
+			}
+			Json result = Json::Object();
+			result["events"] = std::move(events);
+			result["suppressed"] = static_cast<int>(KeyboardGateSuppressedCount());
 			outcome.result = std::move(result);
 			return outcome;
 		}

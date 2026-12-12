@@ -104,6 +104,7 @@ struct DiagLine {
 	std::string text;
 	std::string code;
 	std::string hint;
+	bool from_build = false;  // true for compiler/linker output, false for lint
 };
 
 struct PaletteCommand {
@@ -3147,8 +3148,18 @@ void RenderProblemsTab(const ThemePalette& palette) {
 	ImGui::TextDisabled("%d errors, %d warnings, %d notes", errors, warnings, notes);
 	ImGui::SameLine();
 	const float copy_width = 92.0f;
+	const float clear_width = 62.0f;
 	ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 12.0f,
-		ImGui::GetContentRegionMax().x - copy_width - 8.0f));
+		ImGui::GetContentRegionMax().x - copy_width - clear_width - 16.0f));
+	if (ImGui::Button("Clear", ImVec2(clear_width, 22.0f))) {
+		g.problems.clear();
+		for (auto& file : g.files)
+			file->editor.SetDiagnosticMarkers({});
+		AppendOutput("[problems] cleared diagnostics");
+	}
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Dismiss all diagnostics.");
+	ImGui::SameLine();
 	if (ImGui::Button("Copy All", ImVec2(copy_width, 22.0f))) {
 		const std::string dump = FormatProblemsForClipboard();
 		ImGui::SetClipboardText(dump.c_str());
@@ -3245,13 +3256,17 @@ void RenderWizOutputTab(const ThemePalette& palette) {
 	const auto& summary = casioemu::wizui::GetBuildSummary();
 	if (!summary.ready) {
 		ImGui::Indent(10.0f);
-		ImGui::TextDisabled("No Wiz build yet. Build a Wiz (.wz) or CWiz (.cwiz) source to see its artifact here.");
+		if (!summary.error.empty())
+			ImGui::TextColored(palette.error, "Last build: %s", summary.error.c_str());
+		else
+			ImGui::TextDisabled("No Wiz build yet. Build a Wiz (.wz) or CWiz (.cwiz) source to see its artifact here.");
 		ImGui::Unindent(10.0f);
 		ImGui::EndChild();
 		return;
 	}
 	const char* mode = summary.mode == casioemu::wizui::BuildMode::Rop ? "ROP payload" :
-		(summary.mode == casioemu::wizui::BuildMode::Cwapp ? "CWiz #cwapp" : "ROM");
+		(summary.mode == casioemu::wizui::BuildMode::Cwapp ? "CWiz #cwapp" :
+		 (summary.mode == casioemu::wizui::BuildMode::Patched ? "CWiz #patch (full ROM)" : "ROM"));
 	ImGui::Indent(10.0f);
 	ImGui::TextColored(palette.link, "%s", mode);
 	ImGui::SameLine();
@@ -4284,16 +4299,43 @@ void AppendDiagnostic(LogSeverity severity, const std::string& line) {
 	}
 	if (diag.text.empty())
 		diag.text = line;
-	g.problems.push_back(std::move(diag));
+	// Compiler messages often carry a [rule] prefix: keep it as the Problems
+	// code instead of letting it clutter the message column.
+	if (diag.code.empty() && diag.text.size() > 2 && diag.text[0] == '[') {
+		const size_t close = diag.text.find(']');
+		if (close != std::string::npos) {
+			diag.code = diag.text.substr(1, close - 1);
+			diag.text = trim(diag.text.substr(close + 1));
+		}
+	}
+	diag.from_build = true;
+	// A build can emit the same diagnostic from several layers (lint + compile).
+	// Show one row per unique problem; the Problems tab must be a current view,
+	// not an accumulating transcript.
+	const bool duplicate = std::any_of(g.problems.begin(), g.problems.end(),
+		[&](const DiagLine& p) {
+			return p.file == diag.file && p.line == diag.line && p.column == diag.column &&
+				p.code == diag.code && p.text == diag.text;
+		});
+	if (!duplicate)
+		g.problems.push_back(std::move(diag));
 	AppendOutput(line);
 	if (g.problems.size() > 500)
 		g.problems.erase(g.problems.begin(), g.problems.begin() + 100);
+}
+
+void ClearBuildDiagnostics() {
+	g.problems.erase(std::remove_if(g.problems.begin(), g.problems.end(),
+		[](const DiagLine& p) { return p.from_build; }), g.problems.end());
 }
 
 void NotifyBuildFinished(bool ok) {
 	g.lastBuildOk = ok;
 	g.lastBuildStatus = ok ? "Build succeeded" : "Build failed";
 	if (!ok) {
+		// A failed build invalidates the previous artifact: never leave the
+		// Wiz Output tab showing a stale successful build.
+		casioemu::wizui::ResetBuildSummary();
 		g.panelVisible = true;
 		g.panelTab = 1;
 	}

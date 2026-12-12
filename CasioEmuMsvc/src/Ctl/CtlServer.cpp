@@ -562,10 +562,13 @@ namespace casioemu::ctl {
 			remaining.reserve(state.held_keys.size());
 			for (const auto& held : state.held_keys) {
 				if (held.due <= now) {
-					if (held.arch)
+					if (held.arch) {
+						KeyboardGateAllowsEvent(held.row, held.col, false);
 						emulator.ArchSetHeldKey(held.row, held.col, false);
-					else if (keyboard)
+					}
+					else if (keyboard) {
 						keyboard->PressCode(held.code, false);
+					}
 				}
 				else {
 					remaining.push_back(held);
@@ -612,6 +615,11 @@ namespace casioemu::ctl {
 			if (name == "step.out") {
 				StartStepping(state, emulator, inbound.client, id_value, arguments, StepMode::Out);
 				return;
+			}
+			if (name == "key.releaseall") {
+				// Drop any scheduled auto-release too, otherwise it fires after
+				// the reset and arms the release debounce for the next press.
+				state.held_keys.clear();
 			}
 			try {
 				casioctl::CommandOutcome outcome = casioctl::ExecuteCommand(emulator, name, arguments);

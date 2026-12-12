@@ -24,13 +24,16 @@ enum class DirectiveArg {
     Slot,      // #slot 1..12
     Path,      // #binary "file"
     Number,    // #org 0xE9E0
+    AddressRange,  // #avoidmem 0xD000 0xD16B (inclusive start/end)
     PadSize,   // #pad 256
     Launcher,  // #launcher common [short|medium|long] [backup] [main]
     Text,      // #error text
     Macro,     // #define / #pragma
+    SlotOrNone,  // #cwapp-replace SLOT
+    PatchToken,  // #patch cwreloc1 | #patch addf4table (repeatable)
 };
 
-enum class DirectiveContext { Preprocess, Rop };
+enum class DirectiveContext { Preprocess, Rop, Cwapplink };
 
 struct DirectiveInfo {
     const char* name;
@@ -46,6 +49,7 @@ const DirectiveInfo* find_directive(const std::string& name, DirectiveContext ct
 
 bool is_preprocess_directive(const std::string& name);
 bool is_rop_directive(const std::string& name);
+bool is_cwapplink_directive(const std::string& name);
 
 // Names valid in a context, for suggestions and the linter.
 std::vector<std::string> directive_names(DirectiveContext ctx);
@@ -62,6 +66,10 @@ bool parse_directive_string(const std::string& text, std::string& out, std::stri
 
 // 580 / 880 canonical target names.  Aliases are accepted for compatibility.
 bool canonical_target_name(const std::string& text, std::string& out);
+
+// `#patch` token grammars: a relocation target or a compile flag.
+bool canonical_patch_target(const std::string& text, std::string& out);
+bool is_patch_flag(const std::string& text);
 
 std::string canonical_address(unsigned long v);  // "0xE9E0"
 std::string canonical_decimal(unsigned long v);   // "256"

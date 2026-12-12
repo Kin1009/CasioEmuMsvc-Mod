@@ -9,11 +9,13 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 #include "asm.hpp"
 #include "asset_fallback.hpp"
 #include "cpre.hpp"
 #include "cwiz.hpp"
+#include "cwx_find.hpp"
 #include "wiz.hpp"
 
 namespace wiz {
@@ -259,7 +261,35 @@ static const char* kCwappReturnExtra =
     "    bl 2AD4CH\n"
     "    pop pc\n";
 
-std::string runtime_for(const Target& target, bool extra_app, bool preserve_runtime) {
+static bool is_cwapp_target(const Target& t){ return t.name == "cwapp" || t.name == "cwapp_cwii"; }
+
+// Routines that cannot live in the one shared copy: each app has its own
+// __exit / __restore_preserved / heap watermark / preserve state, and the key
+// wrappers branch to that per-app __exit.  Everything else in runtime.asm is
+// position-independent helper code and is emitted exactly once by cwapplink.
+static const std::set<std::string>& perapp_runtime_labels() {
+    static const std::set<std::string> labels = {
+        "__key_down", "__cwapp_menu_ok1", "__cwapp_off_ok1",
+        "__key_hit", "__cwapp_menu_ok2", "__cwapp_off_ok2", "__key_hit_up", "__key_hit_no",
+        "__key", "__cwapp_menu_ok3", "__cwapp_off_ok3", "__key_x", "__key_y", "__key_f",
+        "__cwapp_off", "__cwapp_off_m", "__cwapp_off_w",
+        "__rt_init",
+        "__preserve", "__pres_area_ok", "__pres_copy", "__pres_fail", "__pres_done",
+        "__restore_preserved", "__rst_one", "__rst_copy", "__rst_done"};
+    return labels;
+}
+
+// Return the label at the start of `line` (column 0), or "" for other lines.
+static std::string column0_label(const std::string& line) {
+    if (line.empty() || !std::isalpha((unsigned char)line[0]) && line[0] != '_') return "";
+    size_t i = 0;
+    while (i < line.size() && (std::isalnum((unsigned char)line[i]) || line[i] == '_')) i++;
+    if (i < line.size() && line[i] == ':') return line.substr(0, i);
+    return "";
+}
+
+std::string runtime_for(const Target& target, bool extra_app, bool preserve_runtime,
+                        RuntimePart part) {
     std::string drop = target.planes == 2 ? ";@1p" : ";@2p";
     bool ok = false;
     std::string text = read_asset("runtime.asm", ok);
@@ -269,12 +299,17 @@ std::string runtime_for(const Target& target, bool extra_app, bool preserve_runt
     // Drawing targets the shadow buffer (SB2); render() copies it to the LCD (SB1).
     out.push_back(fmt("_SB1 EQU %s", "0F800H"));
     out.push_back(fmt("_SB2 EQU %s", target.name == "cwii" ? "0CA54H" : "0DDD3H"));
+    bool in_perapp = false;
     for (const std::string& raw : split(text, '\n')) {
+        std::string label = column0_label(raw);
+        if (!label.empty()) in_perapp = perapp_runtime_labels().count(label) != 0;
+        if (part == RuntimePart::Shared && in_perapp) continue;
+        if (part == RuntimePart::PerApp && !in_perapp) continue;
         std::string line = raw;
         std::string r = rstrip(line);
         if (ends_with(r, drop)) continue;
         if (ends_with(r, ";@seg") && !target.rom_seg) continue;
-        if (ends_with(r, ";@cwapp") && target.name != "cwapp") continue;
+        if (ends_with(r, ";@cwapp") && !is_cwapp_target(target)) continue;
         if (ends_with(r, ";@preserve") && !preserve_runtime) continue;
         if (ends_with(r, ";@off")) {  // VRAM row offset (cw: user y=0 is VRAM row 1)
             if (!target.row_off) continue;
@@ -282,18 +317,50 @@ std::string runtime_for(const Target& target, bool extra_app, bool preserve_runt
         }
         out.push_back(line);
     }
-    if (target.name == "cwapp") {
+    // Shared mode emits only the pure helpers; the return path is per-app.
+    if (part != RuntimePart::Shared && is_cwapp_target(target)) {
         const std::string block = extra_app ? kCwappReturnExtra : kCwappReturnLegacy;
         for (const std::string& line : split(block, '\n')) out.push_back(line);
     }
     return join(out, "\n");
 }
 
+// One four-byte branch per shared runtime label.  The app's original symbol
+// names stay in the source; they simply resolve to these forwarding stubs.
+static std::string runtime_stubs(const SharedRuntimeInfo& shared) {
+    std::string out = "; #sharedruntime: forwarders to the single runtime copy at " +
+                      fmt("%05X", shared.base) + "\n";
+    for (const auto& kv : shared.symbols) {
+        if (kv.second < (int)shared.base) continue;  // EQU constant, not code
+        out += kv.first + ":\n    b " + fmt("%XH", kv.second) + "\n";
+    }
+    return out;
+}
+
+BuildResult build_cwapp_shared_runtime(uint32_t base, bool extra_app, bool preserve_runtime,
+                                       SharedRuntimeInfo& info) {
+    const Target& tg = get_target("cwapp");
+    std::string full = "_ROMSEG EQU 3\n" +
+                       fmt("__HEAP_LO EQU 0x%04X\n__HEAP_HI EQU 0x%04X\n", 0xE820, 0xEDE0) +
+                       runtime_for(tg, extra_app, preserve_runtime, RuntimePart::Shared);
+    Assembler as(tg.core);
+    auto img = as.assemble(full, (int)base);
+    BuildResult res;
+    res.rom = to_bin(img);
+    res.full_asm = full;
+    res.syms = as.syms;
+    if (!img.empty()) info.size = (uint32_t)(img.rbegin()->first + 1 - base);
+    info.base = base;
+    info.symbols = as.syms;
+    info.active = true;
+    return res;
+}
+
 // ------------------------------------------------------------------ pipeline
 static void validate_preserve_ranges(const std::vector<PreserveRange>& ranges,
                                      const Target& tg) {
     if (ranges.empty()) return;
-    if (tg.name != "cwapp")
+    if (!is_cwapp_target(tg))
         throw CompileError("#preserve is only available for the cwapp target", 0, 0,
                            "move the range to a #cwapp source", "build.preserve-target");
     if ((int)ranges.size() > kCwappPreserveRanges)
@@ -335,10 +402,29 @@ static void validate_preserve_ranges(const std::vector<PreserveRange>& ranges,
 static BuildResult finish(const std::string& body, const std::map<std::string, int>& variables,
                           const Target& tg, uint32_t org = 0, bool extra_app = false,
                           const std::vector<PreserveRange>& preserve = {},
-                          bool preserve_used = false) {
+                          bool preserve_used = false, int heap_lo = 0,
+                          const SharedRuntimeInfo* shared = nullptr) {
     validate_preserve_ranges(preserve, tg);
-    std::string full = make_boot(tg, org) + body;
-    if (tg.name == "cwapp") {
+    // The runtime heap starts after the compiler's last RAM allocation. With
+    // multiple allocation windows it uses whatever remains in the window the
+    // allocator ended in (never crossing a reserved window such as cwapp's
+    // E9D4-ED89 stack/injection scratch). Legacy targets keep the old ceiling.
+    int lo = heap_lo < 0xE820 ? 0xE820 : heap_lo;
+    int hi = -1;
+    if (!tg.alloc_windows.empty()) {
+        for (const auto& w : tg.alloc_windows) {
+            if (lo >= w.first && lo <= w.second) { hi = w.second; break; }
+            if (w.first > lo) { lo = w.first; hi = w.second; break; }
+        }
+    } else {
+        hi = is_cwapp_target(tg) ? 0xEDE0 : 0xEF00;
+    }
+    if (hi < 0 || lo >= hi)
+        throw CompileError("no RAM left for the heap", 0, 0,
+                           "reduce global/array usage", "memory.out-of-ram");
+    std::string full = fmt("__HEAP_LO EQU 0x%04X\n__HEAP_HI EQU 0x%04X\n", lo, hi) +
+                       make_boot(tg, org) + body;
+    if (is_cwapp_target(tg)) {
         full += "__cwapp_preserve_init:\n";
         full += "    push lr\n";
         // The state block lives in RAM; clear count and used before the first
@@ -364,7 +450,14 @@ static BuildResult finish(const std::string& body, const std::map<std::string, i
             full += "__restore_preserved:\n    rt\n";
         }
     }
-    if (tg.name != "fwnx") full += runtime_for(tg, extra_app, preserve_used);
+    if (tg.name != "fwnx") {
+        if (shared && shared->active && is_cwapp_target(tg)) {
+            full += runtime_for(tg, extra_app, preserve_used, RuntimePart::PerApp);
+            full += runtime_stubs(*shared);
+        } else {
+            full += runtime_for(tg, extra_app, preserve_used);
+        }
+    }
     Assembler as(tg.core);
     auto img = as.assemble(full);
     BuildResult res;
@@ -464,13 +557,14 @@ BuildResult build_source(const std::string& src, const std::string& target,
     const bool preserve_used =
         tg.name == "cwapp" && (selected.find("preserve(") != std::string::npos ||
                                selected.find("restore_preserved(") != std::string::npos);
-    BuildResult res = finish(r.asm_body, r.variables, tg, org, false, {}, preserve_used);
+    BuildResult res = finish(r.asm_body, r.variables, tg, org, false, {}, preserve_used,
+                             r.heap_lo);
     res.cwapp = tg.name == "cwapp";
     return res;
 }
 
 BuildResult build_cwiz(const std::string& src, const std::string& target,
-                       const std::string& path, uint32_t org) {
+                       const std::string& path, uint32_t org, const SharedRuntimeInfo* shared) {
     const Target& tg = get_target(target.empty() ? DEFAULT_TARGET : target);
     // CWiz is the language with preprocessor directives; Wiz uses `#` for comments.
     CwizPreprocessInfo pp = preprocess_cwiz_info(src, path, tg.name);
@@ -509,14 +603,14 @@ BuildResult build_cwiz(const std::string& src, const std::string& target,
         return res;
     }
     std::string selected = select_sections(pp.text, tg);
-    CwizResult r = compile_cwiz(selected, tg);
+    CwizResult r = compile_cwiz(selected, tg, pp.patch_add_f4_table);
     std::map<std::string, int> vars;
     for (const auto& kv : r.variables) vars[kv.first] = kv.second.addr;
     const bool preserve_used =
         !pp.preserve.empty() || pp.text.find("preserve(") != std::string::npos ||
         pp.text.find("restore_preserved(") != std::string::npos;
     BuildResult res = finish(r.asm_body, vars, tg, org, pp.cwapp_extra, pp.preserve,
-                             preserve_used);
+                             preserve_used, r.heap_lo, shared);
     res.cwapp = tg.name == "cwapp";
     res.slot = pp.slot;
     res.cwapp_extra = pp.cwapp_extra;
@@ -524,7 +618,61 @@ BuildResult build_cwiz(const std::string& src, const std::string& target,
     res.cwapp_text = pp.cwapp_text;
     res.cwapp_icon = pp.cwapp_icon;
     res.cwapp_icon_selected = pp.cwapp_icon_selected;
+    res.cwapp_replace_slot = pp.cwapp_replace_slot;
+    res.patch_target = pp.patch_target;
+    res.patch_add_f4_table = pp.patch_add_f4_table;
     return res;
+}
+
+BuildResult build_patched_cwiz(const std::string& src, const std::string& path,
+                               const std::vector<uint8_t>& base_rom,
+                               std::string& descriptor_json,
+                               std::vector<std::string>& notes,
+                               std::vector<std::string>& warnings) {
+    descriptor_json.clear();
+    notes.clear();
+    warnings.clear();
+
+    // A metadata-only preprocessing pass selects the patch target before the
+    // real compile: cwreloc1 compiles at origin 0 with rom_seg=1 (DSRI #1).
+    const std::string patch_target = cwiz_patch_target(src, path);
+    if (patch_target.empty())
+        throw CompileError("source has no '#patch <target>' directive", 0, 0,
+                           "add '#patch cwreloc1' to the CWiz source",
+                           "build.patch-missing");
+
+    const Target& ptg = get_target(patch_target);
+    BuildResult br = build_cwiz(src, patch_target, path, 0);
+
+    uint32_t blob_entry = 0;
+    auto sit = br.syms.find("_START");
+    if (sit != br.syms.end())
+        blob_entry = (uint32_t)sit->second;
+    else if (br.rom.size() >= 4)
+        blob_entry = (uint32_t)(br.rom[2] | (br.rom[3] << 8));
+    if (blob_entry == 0)
+        throw CompileError("the #patch blob has no _START entry", 0, 0,
+                           "define main() so the boot template emits _START",
+                           "build.patch-entry");
+
+    const int slot = br.cwapp_extra ? br.cwapp_slot
+                                    : (br.cwapp_replace_slot ? br.cwapp_replace_slot : br.slot);
+
+    PatchResult pr = patch_cwx_reloc(base_rom, br.rom, blob_entry,
+                                     (uint32_t)ptg.rom_seg, slot);
+    for (const std::string& w : pr.warnings) warnings.push_back(w);
+    if (!pr.ok)
+        throw CompileError("#patch failed: " + pr.error, 0, 0,
+                           "choose another #slot or pass a valid 256 KiB base ROM",
+                           "build.patch-failed");
+
+    br.rom = std::move(pr.rom);
+    descriptor_json = std::move(pr.descriptor);
+    for (const std::string& line : pr.changes) notes.push_back(line);
+
+    // The image is a complete ROM now, not an unrelocated blob.
+    br.patch_target.clear();
+    return br;
 }
 
 std::string language_of(const std::string& path, const std::string& forced) {
@@ -537,14 +685,18 @@ std::string language_of(const std::string& path, const std::string& forced) {
 }
 
 PathBuild build_path(const std::string& path, const std::string& target,
-                     const std::string& forced_lang, uint32_t org) {
+                     const std::string& forced_lang, uint32_t org,
+                     const SharedRuntimeInfo* shared) {
     bool ok = false;
     std::string text = read_text_file(path, &ok);
     if (!ok) throw CompileError("cannot read file: " + path);
     PathBuild pb;
     pb.lang = language_of(path, forced_lang);
     if (pb.lang == "cwiz")
-        pb.r = build_cwiz(text, target, path, org);
+        pb.r = build_cwiz(text, target, path, org, shared);
+    else if (shared && shared->active)
+        throw CompileError("#sharedruntime requires CWiz sources (.cwiz / .wz with directives)",
+                           0, 0, "convert the app to CWiz", "build.sharedruntime-language");
     else
         pb.r = build_source(text, target, path, org);
     return pb;

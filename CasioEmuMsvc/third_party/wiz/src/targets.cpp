@@ -7,16 +7,50 @@
 namespace wiz {
 
 // var_limit stops the allocator before SB2 (the shadow screen buffer):
-//   cw / cwapp: SB2 = 0xDDD3-0xE5D2, stack starts at 0xE5D3
-//   cwii:       SB2 = 0xCA54-0xE253, stack starts at 0xE254
+//   cw:   SB2 = 0xDDD3-0xE5D2, stack starts at 0xE5D3
+//   cwii: SB2 = 0xCA54-0xE253, stack starts at 0xE254
+//   cwapp: globals 0xE820..0xEDDF, dynamic heap up to 0xEDE0,
+//          app stack grows down inside 0xD16C..0xDBCF. See docs/CWAPP.md.
 const Target TARGET_CWII{"cwii", "ML620909", "template_ML620909.asm", 0x9000, 0x9000,
                          0x9000, 0xCA54, 2, 0, 64, "nX-U8/100", 0, {}};
 const Target TARGET_CW{"cw", "ML620906", "template_ML620906.asm", 0xD000, 0xD000, 0xD000,
                        0xDDD3, 1, 0, 63, "nX-U16/100", 1,
                        {{0xD16C, 0xD175}, {0xD180, 0xD247}, {0xD31A, 0xD391},
                         {0xD392, 0xD521}, {0xD522, 0xD5E9}, {0xD784, 0xD913}}};
-const Target TARGET_CWAPP{"cwapp", "ML620906", "template_cwapp.asm", 0xD000, 0xD000, 0xD000,
-                          0xDDD3, 1, 3, 63, "nX-U16/100", 1, {}};
+// cwapp RAM exclusion map (inclusive).  The eight forbidden ranges and the three
+// immutable single addresses come from the fx-580VN X firmware/OS contract; the
+// two guide-unmapped spans are excluded conservatively (peek/poke there faults).
+// Globals start at 0xE820 and stop before 0xEDE0; the app stack uses 0xD16C-0xDBCF.
+const Target TARGET_CWAPP{
+    "cwapp", "ML620906", "template_cwapp.asm", 0xD000, 0xD000, 0xE820,
+    0xEE00, 1, 3, 63, "nX-U16/100", 1,
+    {{0xD000, 0xD16B}, {0xDBD0, 0xDBDF}, {0xDBE0, 0xDBE7}, {0xDDD3, 0xE5D2},
+     {0xE9D4, 0xED7F}, {0xEDE0, 0xEFFF}, {0xF000, 0xF04F}, {0xF220, 0xF224},
+     {0xF800, 0xFFFF}, {0xF0C3, 0xF0C3}, {0xF0D1, 0xF0D1}, {0xF310, 0xF310},
+     {0xF100, 0xF21F}, {0xF311, 0xF7FF}},
+    // Three safe windows: scratch RAM above the app stack, the ordinary cwapp
+    // global window below the injection stack, and the sliver between that
+    // stack and the firmware-reserved EDE0-EFFF range.
+    {{0xDBE8, 0xDDD2}, {0xE822, 0xE9D3}, {0xED80, 0xEDDF}}};
+// cwreloc: byte-identical to `cw` (origin-0 boot-payload image, cw template),
+// but with rom_seg = 3 so the DSR-aware codegen paths emit `DSRI #3` before
+// ROM-data loads.  This is the mode for code that is compiled at origin 0 and
+// then statically relocated into the bank-3 flash gap by relocate_blob.py:
+// the relocator adds the 0x0E40 offset to data addresses, and the DSRI prefix
+// selects the bank.  `--target cw` (rom_seg = 0) is unchanged.
+static const Target TARGET_CWRELOC{
+    "cwreloc", "ML620906", "template_ML620906.asm", 0xD000, 0xD000, 0xD000,
+    0xDDD3, 1, 3, 63, "nX-U16/100", 1, TARGET_CW.reserved_ram};
+// Bank-1 variant for CY-23D cwapps: same image format, but ROM data/strings are
+// reached through DSR bank 1 after relocation. No ROM address is hardcoded.
+const Target TARGET_CWRELOC1{
+    "cwreloc1", "ML620906", "template_ML620906.asm", 0xD000, 0xD000, 0xD000,
+    0xDDD3, 1, 1, 63, "nX-U16/100", 1, TARGET_CW.reserved_ram};
+// CY-23D: the nX-U16/100 sibling of `cw` with bank-1 ROM data.  The RAM map
+// (and therefore the ROP scratch window E9D4-ED7F) is unchanged from `cw`.
+const Target TARGET_CY23D{
+    "cy23d", "ML620906", "template_ML620906.asm", 0xD000, 0xD000, 0xD000,
+    0xDDD3, 1, 1, 63, "nX-U16/100", 1, TARGET_CW.reserved_ram};
 const Target TARGET_FW{"fwnx", "ML620906", "template_fwnx.asm", 0, 0, 0, 0x40000,
                         1, 0, 63, "nX-U16/100", 0, {}};
 
@@ -25,7 +59,7 @@ const std::string DEFAULT_TARGET = [] {
     return std::string(e && *e ? e : "cwii");
 }();
 
-static const char* const MODELS = "580, 880, cwapp, fwnx";
+static const char* const MODELS = "580, 880, cwapp, cwreloc, cwreloc1, cy23d, fwnx";
 
 std::optional<std::string> canonical(const std::string& name) {
     std::string key;
@@ -34,7 +68,9 @@ std::optional<std::string> canonical(const std::string& name) {
         key += (char)std::tolower((unsigned char)c);
     }
     static const std::unordered_map<std::string, std::string> ALIASES = {
-        {"580", "cw"}, {"cw", "cw"}, {"880", "cwii"}, {"cwii", "cwii"}, {"cwapp", "cwapp"}, {"fwnx", "fwnx"}, {"fw", "fwnx"}};
+        {"580", "cw"}, {"cw", "cw"}, {"880", "cwii"}, {"cwii", "cwii"}, {"cwapp", "cwapp"},
+        {"cwreloc", "cwreloc"}, {"cwreloc1", "cwreloc1"}, {"cy23d", "cy23d"},
+        {"cy23dcwapp", "cy23d"}, {"fwnx", "fwnx"}, {"fw", "fwnx"}};
     auto it = ALIASES.find(key);
     if (it == ALIASES.end()) return std::nullopt;
     return it->second;
@@ -44,6 +80,9 @@ const Target& get_target(const std::string& t) {
     auto name = canonical(t);
     if (!name) throw std::runtime_error(fmt("unknown target '%s' (use %s)", t.c_str(), MODELS));
     if (*name == "cw") return TARGET_CW;
+    if (*name == "cwreloc") return TARGET_CWRELOC;
+    if (*name == "cwreloc1") return TARGET_CWRELOC1;
+    if (*name == "cy23d") return TARGET_CY23D;
     if (*name == "cwii") return TARGET_CWII;
     if (*name == "cwapp") return TARGET_CWAPP;
     if (*name == "fwnx" || *name == "fw") return TARGET_FW;
@@ -209,7 +248,13 @@ std::string select_sections(const std::string& src, const Target& target) {
     for (const auto& sl : slines)
         if (sl.kind == 'h' && contains(sl.names, "all")) has_all = true;
 
-    if (!declared.empty() && !contains(declared, target.name) && !has_all)
+    // Relocation targets emit the same origin-0 image as `cw`; their source
+    // sections are therefore `for cw`. Derive that instead of hardcoding a
+    // per-ROM address or requiring duplicate `#for` sections.
+    const std::string section_name =
+        (target.name == "cwreloc" || target.name == "cwreloc1") ? std::string("cw") : target.name;
+
+    if (!declared.empty() && !contains(declared, section_name) && !has_all)
         throw SectionError(fmt("this file has no 'for %s' section (it has: %s)",
                                target.name.c_str(), join(declared, ", ").c_str()));
 
@@ -221,7 +266,7 @@ std::string select_sections(const std::string& src, const Target& target) {
             if (!active)
                 for (const auto& n : sl.names) {
                     auto c = canonical(n);
-                    if (c && *c == target.name) { active = true; break; }
+                    if (c && *c == section_name) { active = true; break; }
                 }
             out.push_back("");
         } else if (sl.kind == 's') {

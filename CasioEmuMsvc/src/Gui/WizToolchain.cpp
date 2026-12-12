@@ -148,6 +148,25 @@ std::string BundledExamplesDir() {
 	return (std::filesystem::path(WizDataDir()) / "examples").string();
 }
 
+// cwapplink patches a pristine fx-580VN X image.  The running model may be a
+// session image from Build & Run (or a custom model pointing at an already
+// patched ROM), whose mode hooks no longer match the linker signatures.
+std::string BundledStock580Path() {
+	if (const char* base = SDL_GetBasePath()) {
+		const std::filesystem::path b(base);
+		const std::filesystem::path candidates[] = {
+			b / "models" / "fx-580VN X" / "rom.bin",
+			b / ".." / "Resources" / "models" / "fx-580VN X" / "rom.bin",
+		};
+		for (const auto& c : candidates) {
+			std::error_code ec;
+			if (std::filesystem::is_regular_file(c, ec))
+				return c.lexically_normal().string();
+		}
+	}
+	return {};
+}
+
 // Examples are copied out of the app bundle on first use and then live in the
 // user's application-support folder.  Rebuilding or reinstalling the app no
 // longer overwrites edits made in the editor; the Reset Examples action is the
@@ -536,10 +555,25 @@ private:
 			rest >> directive;
 			if (directive != "for")
 				continue;
-			std::string value;
-			rest >> value;
-			if (!value.empty() && std::find(sections.begin(), sections.end(), value) == sections.end())
-				sections.push_back(value);
+			std::string remaining;
+			std::getline(rest, remaining);
+			// Split by comma and whitespace, like targets.cpp parse_header_names
+			std::string cur;
+			for (char c : remaining) {
+				if (c == ',' || c == ' ' || c == '\t' || c == '#') {
+					if (!cur.empty()) {
+						if (std::find(sections.begin(), sections.end(), cur) == sections.end())
+							sections.push_back(cur);
+						cur.clear();
+					}
+					if (c == '#')
+						break;
+				} else {
+					cur.push_back(c);
+				}
+			}
+			if (!cur.empty() && std::find(sections.begin(), sections.end(), cur) == sections.end())
+				sections.push_back(cur);
 		}
 		if (sections.empty())
 			return;
@@ -571,10 +605,13 @@ private:
 		if (picked_target_ || !m_emu)
 			return;
 		picked_target_ = true;
-		if (m_emu->hardware_id == casioemu::HW_CLASSWIZ)
-			target_idx_ = 1;      // fx-580VN X
-		else if (m_emu->hardware_id == casioemu::HW_CLASSWIZ_II)
-			target_idx_ = 0;      // fx-880BTG
+		// CY-23D is HW_CLASSWIZ (4) with u16 false but is a 580-compatible ROM
+		// (256K, same RAM map as 580). Treat all HW_CLASSWIZ as 580 (cw)
+		// and HW_CLASSWIZ_II as 880 (cwii), regardless of u16 flag.
+		if (m_emu->ModelDefinition.hardware_id == casioemu::HW_CLASSWIZ)
+			target_idx_ = 1;      // fx-580VN X, CY-23D, 991CN X, etc. (580/cw)
+		else if (m_emu->ModelDefinition.hardware_id == casioemu::HW_CLASSWIZ_II)
+			target_idx_ = 0;      // fx-880BTG, 991CW, etc. (880/cwii)
 	}
 
 	void AddLog(Sev sev, const std::string& text) {
@@ -621,6 +658,10 @@ private:
 		diags_.clear();
 		built_ok_ = false;
 		editor_.SetErrorMarkers({});
+		// Problems must reflect this build, not the previous one. Live lint
+		// diagnostics for the open file are kept by the shell.
+		casioemu::shell::ClearBuildDiagnostics();
+		casioemu::wizui::ResetBuildSummary();
 		wiz::set_data_dir(WizDataDir());
 		if (wiz::is_cwapplink_path(SourcePath())) {
 			DoBuildLink(run_after);
@@ -630,6 +671,70 @@ private:
 		const std::string src = editor_.GetText();
 		PickTargetFromModel();
 		PickTargetFromSource(src);
+		// `#patch <target>` is a full-ROM build: the source is compiled at origin
+		// 0 for the patch target and relocated into a discovered ROM cave.  The
+		// IDE uses the same shared build API as `wizc` so diagnostics and the
+		// artifact are identical to a command-line build.
+		std::string patch_target;
+		try {
+			if (EffectiveLang() == "cwiz")
+				patch_target = wiz::cwiz_patch_target(src, SourcePath());
+		} catch (const wiz::CompileError& e) {
+			AddLog(Sev::Error, wiz::fmt("%s:%d:%d: %s", SourcePath().c_str(), e.line, e.col,
+											e.what()));
+			casioemu::shell::NotifyBuildFinished(false);
+			return;
+		}
+		if (!patch_target.empty()) {
+			if (!m_emu) {
+				AddLog(Sev::Error, "no running model for #patch (open a calculator first)");
+				casioemu::shell::NotifyBuildFinished(false);
+				return;
+			}
+			std::vector<uint8_t> base;
+			try {
+				base = m_emu->ReadModelResource(StockRomPath());
+			} catch (const std::exception& e) {
+				AddLog(Sev::Error, std::string("cannot read the stock ROM for #patch: ") + e.what());
+				casioemu::shell::NotifyBuildFinished(false);
+				return;
+			}
+			std::string descriptor;
+			std::vector<std::string> notes, warnings;
+			try {
+				last_build_ = wiz::build_patched_cwiz(src, SourcePath(), base,
+													  descriptor, notes, warnings);
+			} catch (const wiz::CompileError& e) {
+				AddLog(Sev::Error, wiz::fmt("%s:%d:%d: %s", SourcePath().c_str(), e.line, e.col,
+												e.what()));
+				casioemu::shell::NotifyBuildFinished(false);
+				return;
+			} catch (const std::exception& e) {
+				AddLog(Sev::Error, e.what());
+				casioemu::shell::NotifyBuildFinished(false);
+				return;
+			}
+			for (const std::string& warning : warnings) AddLog(Sev::Warning, warning);
+			for (const std::string& note : notes) AddLog(Sev::Note, note);
+			AddLog(Sev::Note, wiz::fmt("#patch %s: full %zu-byte ROM", patch_target.c_str(),
+									  last_build_.rom.size()));
+			const std::string desc_path = SourcePath().substr(0, SourcePath().rfind('.')) + ".patch.json";
+			if (!wiz::write_text_file(desc_path, descriptor))
+				AddLog(Sev::Warning, "cannot write patch descriptor: " + desc_path);
+			else
+				AddLog(Sev::Note, "patch descriptor: " + desc_path);
+			last_build_source_ = src;
+			built_ok_ = true;
+			rop_launcher_hex_.clear();
+			const size_t size = last_build_.rom.size();
+			WriteArtifacts();
+			PublishBuildSummary(casioemu::wizui::BuildMode::Patched, size,
+								wiz::fmt("#patch %s", patch_target.c_str()));
+			casioemu::shell::NotifyBuildFinished(true);
+			if (run_after)
+				LoadIntoEmulator();   // #patch produces a complete ROM image
+			return;
+		}
 		// A ROP target (or a `#rop` source) is a gadget-chain payload, not a ROM
 		// image: compile it with the ROP backend and hand the bytes to the
 		// debugger.
@@ -639,8 +744,10 @@ private:
 		}
 		// `wizc` auto-detects a #cwapp section.  The debugger must do the same,
 		// otherwise selecting "580 fx-580VN X" builds a plain 1 KB program and
-		// then tries to load it over the firmware.
-		if (TargetName() == std::string("cw") && EffectiveLang() == "cwiz" && SourceHasCwapp(src)) {
+		// then tries to load it over the firmware. CY-23D is 580-compatible
+		// but its ROM hooks differ from 580VN X, so keep it plain for Build & Run.
+		if (TargetName() == std::string("cw") && EffectiveLang() == "cwiz" && SourceHasCwapp(src) &&
+			!(m_emu && m_emu->ModelDefinition.model_name == "CY-23D")) {
 			target_idx_ = 2;
 			AddLog(Sev::Note, "source has #cwapp; switching to the firmware app target");
 		}
@@ -710,6 +817,8 @@ private:
 		diags_.clear();
 		built_ok_ = false;
 		editor_.SetErrorMarkers({});
+		casioemu::shell::ClearBuildDiagnostics();
+		casioemu::wizui::ResetBuildSummary();
 		if (!m_emu) {
 			AddLog(Sev::Error, "no running model");
 			casioemu::shell::NotifyBuildFinished(false);
@@ -725,7 +834,16 @@ private:
 		const std::string project = SourcePath();
 		std::vector<uint8_t> stock;
 		try {
-			stock = m_emu->ReadModelResource(StockRomPath());
+			const std::string bundled = BundledStock580Path();
+			if (!bundled.empty()) {
+				std::ifstream stream(bundled, std::ios::binary);
+				if (!stream)
+					throw std::runtime_error("cannot open bundled stock ROM: " + bundled);
+				stock.assign(std::istreambuf_iterator<char>{stream},
+							 std::istreambuf_iterator<char>{});
+			} else {
+				stock = m_emu->ReadModelResource(StockRomPath());
+			}
 		} catch (const std::exception& e) {
 			AddLog(Sev::Error, std::string("cannot read the stock ROM: ") + e.what());
 			casioemu::shell::NotifyBuildFinished(false);
@@ -772,6 +890,8 @@ private:
 		diags_.clear();
 		built_ok_ = false;
 		editor_.SetErrorMarkers({});
+		casioemu::shell::ClearBuildDiagnostics();
+		casioemu::wizui::ResetBuildSummary();
 
 		const std::string model = std::string(HardwareTarget()) == "cwii" ? "880" : "580";
 		AddLog(Sev::Note, wiz::fmt("building for rop (%s)", ModelLabel(model == "880" ? "cwii" : "cw")));
@@ -825,7 +945,7 @@ private:
 		};
 
 		std::string rac_path = wiz::default_rac_path();
-		// A development build often sits in CasioEmuMsvc-Mac/build-* while the
+		// A development build often sits in CasioEmuMsvc-Mod/build-* while the
 		// RAC checkout is in the repository root.  The model's session image
 		// lives at <model>/wiz, so <model>/../../tools is the repo root.
 		if (!wiz::rac_available(rac_path) && m_emu) {

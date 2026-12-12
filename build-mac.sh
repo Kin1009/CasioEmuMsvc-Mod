@@ -42,10 +42,21 @@ fi
 START_TIME=$SECONDS
 
 # ---------------- CLEAN ----------------
-log "Cleaning build directory..."
-time rm -rf build
-time mkdir build
-ok "Clean complete"
+# Use --clean to force a full rebuild; otherwise do incremental (ccache makes it fast)
+if [[ "${1:-}" == "--clean" ]]; then
+    log "Cleaning build directory (--clean)..."
+    time rm -rf build
+    time mkdir build
+    ok "Clean complete"
+else
+    if [[ ! -d build ]]; then
+        log "No build directory, creating..."
+        time mkdir -p build
+        ok "Build dir created"
+    else
+        log "Incremental build (use --clean for full rebuild, ccache 75% hit)..."
+    fi
+fi
 
 # ---------------- CONFIGURE ----------------
 log "Configuring CMake (verbose mode)..."

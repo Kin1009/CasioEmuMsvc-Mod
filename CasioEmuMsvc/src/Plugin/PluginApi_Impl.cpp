@@ -26,6 +26,8 @@
 #include <SDL.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +36,69 @@
 #include <limits>
 #include <memory>
 #include <typeinfo>
+
+std::vector<KeyboardEventRecord>& GlobalKeyboardEvents() {
+	static std::vector<KeyboardEventRecord> events;
+	return events;
+}
+
+namespace {
+	uint64_t g_keyboard_event_sequence = 0;
+	void RecordKeyboardEvent(int ki, int ko, bool pressed, const char* source) {
+		GlobalKeyboardEvents().push_back({++g_keyboard_event_sequence, ki, ko, pressed, source});
+	}
+
+	using KeyClock = std::chrono::steady_clock;
+	// key.press is a complete down/up tap, so the down-state flag alone is
+	// sufficient to reject repeated holds. A release debounce would throttle
+	// fast successive presses, so keep it at zero.
+	constexpr auto kKeyReleaseDebounce = std::chrono::milliseconds(0);
+	struct KeyGateState {
+		bool down = false;
+		KeyClock::time_point last_up{};
+	};
+	std::mutex g_key_gate_mutex;
+	std::map<std::pair<int, int>, KeyGateState> g_key_gate;
+	std::atomic<uint64_t> g_key_gate_suppressed{0};
+
+	bool KeyGateAllows(int ki, int ko, bool pressed) {
+		std::lock_guard<std::mutex> lock(g_key_gate_mutex);
+		auto& state = g_key_gate[{ki, ko}];
+		const auto now = KeyClock::now();
+		if (pressed) {
+			if (state.down || (now - state.last_up) < kKeyReleaseDebounce) {
+				++g_key_gate_suppressed;
+				return false;
+			}
+			state.down = true;
+			return true;
+		}
+		if (!state.down)
+			return false;
+		state.down = false;
+		state.last_up = now;
+		return true;
+	}
+}
+
+uint64_t KeyboardGateSuppressedCount() {
+	return g_key_gate_suppressed.load();
+}
+
+bool KeyboardGateAllowsEvent(int ki, int ko, bool pressed) {
+	return KeyGateAllows(ki, ko, pressed);
+}
+
+void KeyboardGateResetAll() {
+	std::lock_guard<std::mutex> lock(g_key_gate_mutex);
+	for (auto& entry : g_key_gate) {
+		entry.second.down = false;
+		// A release-all is a synthetic reset, not a physical key-up. Set a safe
+		// past timestamp (time_point::min() would overflow the subtraction below
+		// and arm the debounce permanently).
+		entry.second.last_up = KeyClock::now() - kKeyReleaseDebounce - std::chrono::seconds(1);
+	}
+}
 
 extern std::vector<UIWindow*> windows;
 extern SDL_Window* window;
@@ -311,14 +376,26 @@ class PluginApi_Impl : public PluginApi {
 				typeid(casioemu::IKeyboardAutomation).name());
 		}
 		void Key(int ki, int ko, bool pressed) override {
+			const bool allowed = KeyGateAllows(ki, ko, pressed);
+			RecordKeyboardEvent(ki, ko, pressed, allowed ? "host.key" : "host.key.suppressed");
+			if (!allowed)
+				return;
 			if (auto* kbd = GetKbd())
 				kbd->Key(ki, ko, pressed);
 		}
 		void ReleaseAll() override {
+			RecordKeyboardEvent(-1, -1, false, "host.releaseall");
+			KeyboardGateResetAll();
 			if (auto* kbd = GetKbd())
 				kbd->ReleaseAll();
 		}
 		void PressCode(uint8_t code, bool pressed) override {
+			const int ki = code & 0x0f;
+			const int ko = (code >> 4) & 0x0f;
+			const bool allowed = KeyGateAllows(ki, ko, pressed);
+			RecordKeyboardEvent(ki, ko, pressed, allowed ? "host.code" : "host.code.suppressed");
+			if (!allowed)
+				return;
 			if (auto* kbd = GetKbd())
 				kbd->PressCode(code, pressed);
 		}

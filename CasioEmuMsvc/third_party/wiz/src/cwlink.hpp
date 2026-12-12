@@ -39,6 +39,7 @@ struct CwappLinkApp {
     uint32_t entry = 0;       // _APP entry
     uint32_t size = 0;        // code block size
     uint8_t mode_code = 0;    // firmware mode id (E0..FF)
+    int replace_slot = 0;     // #cwapp-replace N: replace built-in slot N, no new mode
 };
 
 struct CwappLinkResult {
@@ -51,6 +52,9 @@ struct CwappLinkResult {
     std::vector<uint8_t> rom;
     std::vector<std::pair<uint32_t, uint32_t>> changed;  // diff spans
     std::vector<std::string> summary;                    // per-app human lines
+    bool shared_runtime = false;     // the manifest contains #sharedruntime
+    uint32_t runtime_base = 0;       // where the single runtime copy was written
+    uint32_t runtime_size = 0;
 };
 
 // Parse and build `manifest_path` against `base_rom` (the stock fx-580VN X
@@ -81,6 +85,10 @@ bool parse_cwapplink_manifest(const std::string& manifest_path, std::vector<Cwap
 
 // True when the path ends in .cwapplink (case-insensitive).
 bool is_cwapplink_path(const std::string& path);
+
+// True when the manifest contains a `#sharedruntime` directive.  Unknown
+// directives in a manifest are ignored (they are comments to older tools).
+bool cwapplink_shared_runtime(const std::string& manifest_path);
 
 // The fx-580VN X mode-menu shortcut for an app slot.  Slots 1..24 map to
 // "1".."9", "A".."F", "x", "y", "z", "M", "+", "-", "*", "/", "."

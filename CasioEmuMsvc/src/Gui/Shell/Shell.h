@@ -30,6 +30,8 @@ void SetLiveSession(const std::string& modelPath, const std::string& modelName,
 	const std::string& romPath);
 void AppendOutput(const std::string& line);
 void AppendDiagnostic(LogSeverity severity, const std::string& line);
+// Remove diagnostics produced by a previous build (keeps live lint results).
+void ClearBuildDiagnostics();
 void NotifyBuildFinished(bool ok);
 
 // Main-loop requests consumed by casioemu.cpp.

@@ -29,8 +29,10 @@ inline void calc2(word& sum, byte* bt, int len) {
 }
 
 RomInfo rom_info(std::vector<byte>& rom, const std::vector<byte>& flash, bool checksum) {
+	if (rom.empty() || rom.size() < 2)
+		return RomInfo{};
 	auto dat = rom.data();
-	auto dat2 = (byte*)flash.data(); // this is hack xD
+	auto dat2 = flash.empty() ? nullptr : (byte*)flash.data(); // this is hack xD
 	RomInfo ri{};
 	auto spinit = *(word*)dat;
 	enum {

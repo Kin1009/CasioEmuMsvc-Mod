@@ -47,10 +47,19 @@ const std::vector<DirectiveInfo> kDirectives = {
      "#cwapp - compile as the fx-580VN X firmware app (after #for 580)"},
     {"slot", DirectiveArg::Slot, DirectiveContext::Preprocess, "preproc.directive-argument",
      "#slot 1..12 - menu slot for a #cwapp build"},
+    {"cwapp-replace", DirectiveArg::SlotOrNone, DirectiveContext::Preprocess,
+     "preproc.directive-argument",
+     "#cwapp-replace SLOT - replace the built-in cwapp in this menu slot (after #cwapp)"},
+    {"patch", DirectiveArg::PatchToken, DirectiveContext::Preprocess, "preproc.directive-argument",
+     "#patch cwreloc1 [addf4table] - relocate the blob into a discovered ROM cave and "
+     "patch its menu slot; addf4table forces the F4xx Vietnamese glyph tables"},
     {"binary", DirectiveArg::Path, DirectiveContext::Preprocess, "preproc.directive-argument",
      "#binary \"file.bin\" - full firmware image (fwnx target)"},
     {"org", DirectiveArg::Number, DirectiveContext::Preprocess, "preproc.directive-argument",
      "#org 0x25000 - firmware/ROP origin (metadata for #cwapp)"},
+    {"avoidmem", DirectiveArg::AddressRange, DirectiveContext::Preprocess,
+     "preproc.directive-argument",
+     "#avoidmem START END - reserve an inclusive RAM range for explicit [[at]] placement"},
 
     // ROP backend directives
     {"rop", DirectiveArg::None, DirectiveContext::Rop, "preproc.directive-context",
@@ -63,6 +72,12 @@ const std::vector<DirectiveInfo> kDirectives = {
      "#nopad - no trailing null buffer"},
     {"launcher", DirectiveArg::Launcher, DirectiveContext::Rop, "preproc.directive-argument",
      "#launcher common|simple [...] - launcher stub"},
+
+    // .cwapplink project directives (the linker input, not CWiz source).
+    {"sharedruntime", DirectiveArg::None, DirectiveContext::Cwapplink, "link.sharedruntime",
+     "#sharedruntime - emit one cwapp runtime for the whole .cwapplink project (default)"},
+    {"nosharedruntime", DirectiveArg::None, DirectiveContext::Cwapplink, "link.nosharedruntime",
+     "#nosharedruntime - opt out of the default shared cwapp runtime"},
 };
 
 std::string trim(const std::string& s) {
@@ -113,6 +128,12 @@ bool is_preprocess_directive(const std::string& name) {
 bool is_rop_directive(const std::string& name) {
     for (const auto& d : kDirectives)
         if (name == d.name && d.context == DirectiveContext::Rop) return true;
+    return false;
+}
+
+bool is_cwapplink_directive(const std::string& name) {
+    for (const auto& d : kDirectives)
+        if (name == d.name && d.context == DirectiveContext::Cwapplink) return true;
     return false;
 }
 
@@ -221,7 +242,43 @@ bool canonical_target_name(const std::string& text, std::string& out) {
         out = "880";
         return true;
     }
+    // CY-23D is an nX-U16/100 sibling of the 580.  It has its own RAC model
+    // directory (`cy23d/`), so keep its name distinct from `580` here.
+    if (key == "cy23d" || key == "cy23dcwapp") {
+        out = "cy23d";
+        return true;
+    }
+    if (key == "cwappcwii" || key == "cwapp880" || key == "880app" || key == "cwapp_cwii") {
+        out = "cwapp_cwii";
+        return true;
+    }
     return false;
+}
+
+bool canonical_patch_target(const std::string& text, std::string& out) {
+    std::string key;
+    for (char c : text) {
+        if (c == ' ' || c == '\t' || c == '-' || c == '_') continue;
+        key += (char)std::tolower((unsigned char)c);
+    }
+    if (key == "cwreloc1" || key == "cy23d" || key == "cy23dcwapp" || key == "reloc1") {
+        out = "cwreloc1";
+        return true;
+    }
+    if (key == "cwreloc") {
+        out = "cwreloc";
+        return true;
+    }
+    return false;
+}
+
+bool is_patch_flag(const std::string& text) {
+    std::string key;
+    for (char c : text) {
+        if (c == ' ' || c == '\t' || c == '-' || c == '_') continue;
+        key += (char)std::tolower((unsigned char)c);
+    }
+    return key == "addf4table";
 }
 
 std::string canonical_address(unsigned long v) { return fmt("0x%lX", v); }

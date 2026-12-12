@@ -271,6 +271,19 @@ public:
 class UIWindow;
 #endif
 
+struct KeyboardEventRecord {
+	uint64_t sequence;
+	int ki;
+	int ko;
+	bool pressed;
+	std::string source;
+};
+
+std::vector<KeyboardEventRecord>& GlobalKeyboardEvents();
+uint64_t KeyboardGateSuppressedCount();
+bool KeyboardGateAllowsEvent(int ki, int ko, bool pressed);
+void KeyboardGateResetAll();
+
 #if !defined(CASIOEMU_HEADLESS_PLUGIN)
 // Computed from sizeof(UIWindow) plus the ABI revision.  The host and the SDK
 // must produce the same number; PLUGIN_EXPORT_ABI embeds it in the dylib.

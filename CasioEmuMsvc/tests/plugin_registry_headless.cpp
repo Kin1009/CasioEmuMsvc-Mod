@@ -244,6 +244,10 @@ public:
 		std::cout << "  [plugin] " << (name ? name : "") << " " << (version ? version : "") << "\n";
 		return true;
 	}
+	bool RegisterArchitectureProvider(casioemu::IArchitectureProvider* provider) override {
+		(void)provider;
+		return false;
+	}
 
 private:
 	std::string id_;

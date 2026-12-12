@@ -29,6 +29,10 @@ constexpr int kMenuBase = 0x7FF8;
 constexpr int kHook = 0x25E1E;
 constexpr uint8_t kHookNew[4] = {0x00, 0xF3, 0x40, 0x0E};  // B 3:0E40
 constexpr int kBootDispatch = 0x29448;  // BL main function 2:E234 in stock
+// The shared runtime goes into the *last* long erased run of the image, just
+// before the tail (which on a stock 580 holds model data).  Both ends of that
+// window are discovered from the ROM bytes; no per-model address is stored.
+constexpr uint32_t kSharedRuntimeReserve = 0x2000;  // 8 KB window at the tail
 
 std::string basename_of(const std::string& path) {
     return fs::path(path).filename().string();
@@ -121,6 +125,69 @@ cwmode::Image blank_580_icon() {
 
 bool is_cwapplink_path(const std::string& path) {
     return ends_with(to_lower(path), ".cwapplink");
+}
+
+// Discover the erased window for the single shared runtime.  Scan backwards
+// from the end of the image to find the last run of 0xFF bytes, then reserve
+// `kSharedRuntimeReserve` bytes at its end.  App blocks start at the *beginning*
+// of the erased area (the code cave cwmode already discovers), and appended
+// mode tables follow them, so a tail window cannot overlap either.
+static bool find_shared_runtime_window(const std::vector<uint8_t>& rom, uint32_t& base,
+                                       uint32_t& limit, std::string& error) {
+    // Find the longest erased run in the upper half of the image.  Stock dumps
+    // have one huge run between the firmware code and the model-data tail;
+    // trailing non-FF tail bytes must not stop the scan.
+    size_t best_end = 0, best_len = 0;
+    size_t i = rom.size();
+    while (i > rom.size() / 2) {
+        size_t end = i;
+        while (i > rom.size() / 2 && rom[i - 1] == 0xFF) i--;
+        if (end - i > best_len) { best_len = end - i; best_end = end; }
+        if (i > rom.size() / 2) i--;  // step over the non-FF byte that ended the run
+    }
+    if (best_len < kSharedRuntimeReserve + 0x100) {
+        error = fmt("this ROM has no %u-byte erased tail for #sharedruntime (found %zu bytes)",
+                    kSharedRuntimeReserve, best_len);
+        return false;
+    }
+    uint32_t candidate = (uint32_t)(best_end - kSharedRuntimeReserve);
+    candidate &= ~1u;
+    if (candidate + 0x100 > (uint32_t)best_end) {
+        error = "the erased tail is too small for a shared runtime";
+        return false;
+    }
+    base = candidate;
+    limit = (uint32_t)best_end;
+    return true;
+}
+
+bool cwapplink_shared_runtime(const std::string& manifest_path) {
+    // A single shared runtime is the default for cwapplink. Projects may opt
+    // out with #nosharedruntime; legacy .wz-only projects fall back to
+    // per-app runtimes because the shared runtime requires CWiz sources.
+    bool explicit_on = false, explicit_off = false;
+    std::vector<std::string> entries;
+    std::ifstream in(manifest_path, std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string t = strip(line);
+        if (t.empty() || t[0] == '#') {
+            if (t.rfind("#nosharedruntime", 0) == 0) explicit_off = true;
+            else if (t.rfind("#sharedruntime", 0) == 0) {
+                const std::string rest = strip(t.substr(14));
+                if (rest == "off" || rest == "no" || rest == "0") explicit_off = true;
+                else explicit_on = true;
+            }
+            continue;
+        }
+        entries.push_back(t);
+    }
+    if (explicit_off) return false;
+    if (explicit_on) return true;
+    for (const auto& e : entries)
+        if (e.size() >= 3 && e.substr(e.size() - 3) == ".wz") return false;
+    return true;
 }
 
 std::string slot_key_label(int slot) {
@@ -226,6 +293,29 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
         return out;
     }
 
+    out.shared_runtime = cwapplink_shared_runtime(manifest_path);
+    SharedRuntimeInfo shared;
+    BuildResult shared_built;
+    uint32_t shared_limit = 0;
+    if (out.shared_runtime) {
+        std::string window_error;
+        if (!find_shared_runtime_window(base_rom, shared.base, shared_limit, window_error)) {
+            out.error = window_error;
+            return out;
+        }
+        shared_built = build_cwapp_shared_runtime(shared.base, true, false, shared);
+        out.runtime_base = shared.base;
+        out.runtime_size = shared.size;
+        if (shared.base + shared.size > shared_limit) {
+            out.error = fmt("the shared runtime needs %u bytes but only %u are free in the "
+                            "discovered erased tail",
+                            shared.size, shared_limit - shared.base);
+            return out;
+        }
+        out.summary.push_back(fmt("  shared runtime  base %05X %5u bytes", shared.base,
+                                  shared.size));
+    }
+
     std::vector<Prepared> prepared;
     std::map<int, std::string> identities;
     for (const CwappLinkEntry& entry : entries) {
@@ -233,7 +323,8 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
         p.app.path = entry.path;
         p.app.line = entry.line;
         try {
-            p.built = build_path(entry.path, "cwapp", "").r;
+            p.built = build_path(entry.path, "cwapp", "", 0,
+                                 out.shared_runtime ? &shared : nullptr).r;
         } catch (const SectionError& e) {
             out.error = std::string("not a #cwapp source: ") + e.what();
             out.error_file = entry.path;
@@ -259,12 +350,18 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
             out.error_file = entry.path;
             return out;
         }
-        p.app.legacy = !p.built.cwapp_extra;
-        p.app.slot = p.app.legacy ? p.built.slot : p.built.cwapp_slot;
+        p.app.replace_slot = p.built.cwapp_replace_slot;
+        // A `#cwapp-replace N` app takes over stock slot N, so it follows the
+        // legacy slot/dispatcher path even though it uses the extra-form
+        // #cwapp line for its menu text and icon arguments.
+        p.app.legacy = !p.built.cwapp_extra || p.app.replace_slot > 0;
+        p.app.slot = p.app.legacy ? (p.app.replace_slot > 0 ? p.app.replace_slot : p.built.slot)
+                                  : p.built.cwapp_slot;
         p.app.legacy_slot = p.app.legacy ? p.app.slot : 0;
         if (p.app.legacy) {
             if (p.app.slot < 1 || p.app.slot > kLegacySlots) {
-                out.error = fmt("legacy #cwapp slots are 1..%d, got %d", kLegacySlots, p.app.slot);
+                out.error = fmt("#cwapp-replace needs a stock menu slot 1..%d, got %d",
+                                kLegacySlots, p.app.slot);
                 out.error_file = entry.path;
                 return out;
             }
@@ -381,23 +478,31 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
 
     // ---- assign code blocks
     int legacy_count = 0;
-    for (const Prepared& p : prepared)
+    bool has_replace = false;
+    for (const Prepared& p : prepared) {
         if (p.app.legacy) legacy_count++;
+        if (p.app.replace_slot > 0) has_replace = true;
+    }
+    // A replacement app cannot use the byte-exact single-slot patch: that path
+    // re-compiles the bare #cwapp template and would drop our payload.  Always
+    // route replacements through the dispatcher installed at 3:0E40.
+    const bool single_legacy = legacy_count == 1 && !has_replace;
     const bool have_extras = legacy_count < (int)prepared.size();
     // 8 bytes per app (cmp+bne, B) plus the 12-byte replay tail, prefixed by
     // the 6-byte clear of the boot-path flag.
     const uint32_t dispatcher_size =
-        legacy_count > 1 ? (uint32_t)(8 * legacy_count + 12 + 6) : 0;
+        (legacy_count > 1 || has_replace) ? (uint32_t)(8 * legacy_count + 12 + 6) : 0;
     // Multi-legacy ROMs also need a boot dispatcher: after ON the firmware
     // reaches the main hook at 2:9448 with the running mode id in R0.  Each
     // match sets the boot-path flag (clobbering R0) and calls the app.
-    const uint32_t boot_size = legacy_count > 1 ? (uint32_t)(18 * legacy_count + 4) : 0;
+    const uint32_t boot_size =
+        (legacy_count > 1 || has_replace) ? (uint32_t)(18 * legacy_count + 4) : 0;
     uint32_t cursor = kCodeStart + dispatcher_size + boot_size;
     if (cursor & 1) cursor++;
 
     std::vector<std::pair<uint32_t, uint32_t>> used;  // base, size
     auto place = [&](Prepared& p) {
-        if (p.app.legacy && legacy_count == 1) {
+        if (p.app.legacy && single_legacy) {
             p.app.base = kCodeStart;
             cursor = kCodeStart + p.app.size;
             if (cursor & 1) cursor++;
@@ -405,6 +510,12 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
             p.app.base = cursor;
             cursor += p.app.size;
             if (cursor & 1) cursor++;
+        }
+        if (out.shared_runtime && p.app.base + p.app.size > shared.base) {
+            out.error = fmt("app %s at %05X overlaps the discovered shared runtime at %05X",
+                            basename_of(p.app.path).c_str(), p.app.base, shared.base);
+            out.error_file = p.app.path;
+            return false;
         }
         if (p.app.base + p.app.size > kRomSize) {
             out.error = fmt("the project does not fit: %s starts at %05X and needs %u bytes",
@@ -419,10 +530,10 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
     // The single legacy app must stay at 3:0E40 (the firmware hook target);
     // place everything else in manifest order.
     for (Prepared& p : prepared)
-        if (p.app.legacy && legacy_count == 1)
+        if (p.app.legacy && single_legacy)
             if (!place(p)) return out;
     for (Prepared& p : prepared)
-        if (!(p.app.legacy && legacy_count == 1))
+        if (!(p.app.legacy && single_legacy))
             if (!place(p)) return out;
 
     std::sort(used.begin(), used.end());
@@ -437,7 +548,7 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
     // 06, 07, 03, 0C, 88, 45, 4B, 89, 4A) and the legacy trampoline's E0.
     const int id_limit = 0xC0;  // A0..BF
     int next_id = 0xA0;
-    if (legacy_count == 1) {
+    if (single_legacy) {
         for (Prepared& p : prepared)
             if (p.app.legacy) p.app.mode_code = 0xE0;  // exact legacy bytes
     } else {
@@ -467,7 +578,8 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
             built = p.built;  // exact legacy build
         } else {
             try {
-                built = build_path(p.app.path, "cwapp", "", p.app.base).r;
+                built = build_path(p.app.path, "cwapp", "", p.app.base,
+                                   out.shared_runtime ? &shared : nullptr).r;
             } catch (const CompileError& e) {
                 out.error = e.what();
                 out.error_file = p.app.path;
@@ -513,7 +625,7 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
     };
 
     Prepared* legacy_one = nullptr;
-    if (legacy_count == 1) {
+    if (single_legacy) {
         for (Prepared& p : prepared)
             if (p.app.legacy) legacy_one = &p;
     }
@@ -547,7 +659,20 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
         std::memcpy(rom.data() + p.app.base, code.data(), code.size());
     }
 
-    if (legacy_count > 1) {
+    if (out.shared_runtime) {
+        // The single runtime copy lives above every app block and below the
+        // ROM tail, so no app payload or cwmode table can overlap it.
+        if (shared.base + shared.size > shared_limit ||
+            shared_built.rom.size() < shared.base + shared.size) {
+            out.error = "the shared runtime does not fit its reserved flash window";
+            return out;
+        }
+        if (!blank_or_force(shared.base, shared.size, manifest_path)) return out;
+        std::memcpy(rom.data() + shared.base, shared_built.rom.data() + shared.base,
+                    shared.size);
+    }
+
+    if (legacy_count > 1 || has_replace) {
         // Dispatcher at 3:0E40: compare R8 with each legacy mode id, otherwise
         // replay the two instructions the hook replaced.  Clear the boot-path
         // flag first: these apps are entered at _APP, not through _TRAMP.
@@ -640,6 +765,12 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
             out.error = cr.error;
             return out;
         }
+        if (out.shared_runtime && cr.final_cursor > shared.base) {
+            out.error = fmt("the appended mode data ends at %05X and overlaps the shared "
+                            "runtime at %05X",
+                            cr.final_cursor, shared.base);
+            return out;
+        }
         rom = std::move(cr.rom);
         if (legacy_count > 0) {
             // cwmode took over the main hook.  Put a small legacy dispatcher in
@@ -663,6 +794,11 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
             std::vector<uint8_t> fb = branch(0x00, cw_fallback);
             boot.insert(boot.end(), fb.begin(), fb.end());
             uint32_t boot_addr = (cr.final_cursor + 1) & ~1u;
+            if (out.shared_runtime && boot_addr + boot.size() > shared.base) {
+                out.error = fmt("the boot dispatcher at %05X overlaps the shared runtime at %05X",
+                                boot_addr, shared.base);
+                return out;
+            }
             if (boot_addr + boot.size() > kRomSize) {
                 out.error = "the boot dispatcher does not fit after the appended modes";
                 return out;

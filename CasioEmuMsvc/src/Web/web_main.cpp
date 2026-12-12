@@ -19,6 +19,8 @@
 #include <string>
 
 bool low_perf_ext = false;
+/* Face zoom for the embedded Open Note window (1 = fit the canvas). */
+namespace casioemu { float g_web_face_zoom = 1.0f; }
 char* n_ram_buffer = nullptr;
 casioemu::MMU* me_mmu = nullptr;
 casioemu::Emulator* m_emu = nullptr;
@@ -247,6 +249,12 @@ void casioemu_web_resize(int width, int height) {
 
 void casioemu_web_syncfs() {
 	SyncPersistentFs();
+}
+
+void casioemu_web_set_zoom(float zoom) {
+	if (zoom < 0.5f) zoom = 0.5f;
+	if (zoom > 3.0f) zoom = 3.0f;
+	casioemu::g_web_face_zoom = zoom;
 }
 
 }
