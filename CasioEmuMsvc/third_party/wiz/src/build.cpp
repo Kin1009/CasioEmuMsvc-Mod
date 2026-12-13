@@ -415,6 +415,14 @@ std::string runtime_for(const Target& target, bool extra_app, bool preserve_runt
     out.push_back(fmt("_SB2 EQU %s", (target.name == "cwii" || target.name == "cwapp_cwii" ||
                                       target.name == "cwapp_880plus")
                                          ? "0CA54H" : "0DDD3H"));
+    // CWII firmware apps keep their globals and heap at 0xA800..0xC9FF --
+    // well below runtime.asm's generic 0xD000 "RAM starts here" threshold in
+    // __rpeek.  Without this adjustment print()/text() read RAM char arrays
+    // (line1..line4, addr1..addr4, status) as ROM data: the bytes are garbage,
+    // the f_text loop never sees a NUL, and the app spins in glyph rendering
+    // forever (boot text still appears because string literals are real ROM).
+    // The 580 cwapp keeps its 0xE820+ globals and therefore keeps 0xD000.
+    const bool cwii_app = target.name == "cwapp_cwii" || target.name == "cwapp_880plus";
     bool in_perapp = false;
     for (const std::string& raw : split(text, '\n')) {
         std::string label = column0_label(raw);
@@ -431,6 +439,9 @@ std::string runtime_for(const Target& target, bool extra_app, bool preserve_runt
             if (!target.row_off) continue;
             line = replace_all(line, "#32 ;@off", fmt("#%d ;@off", 32 * target.row_off));
         }
+        if (cwii_app && line.find("CMP R1, #0D0H") != std::string::npos &&
+            line.find(";@seg") != std::string::npos)
+            line = replace_all(line, "#0D0H", "#090H");
         out.push_back(line);
     }
     if (target.name == "cwapp_880plus") {
