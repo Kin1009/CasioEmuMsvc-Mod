@@ -17,6 +17,32 @@ const Target TARGET_CW{"cw", "ML620906", "template_ML620906.asm", 0xD000, 0xD000
                        0xDDD3, 1, 0, 63, "nX-U16/100", 1,
                        {{0xD16C, 0xD175}, {0xD180, 0xD247}, {0xD31A, 0xD391},
                         {0xD392, 0xD521}, {0xD522, 0xD5E9}, {0xD784, 0xD913}}};
+// cwapp_cwii: a genuine firmware-app target for the fx-92B Secondaire
+// (CWII / ML620909 / nX-U8/100, EY-007A, ROM hash
+// 3c5b26a5...12b20e06).  Evidence for this map:
+//   * 0x9000..0x91FF holds live firmware variables (0x91A1 = current mode id,
+//     read by the main dispatcher at 0x34ACE; 0x91A3/0x91D1 are written by
+//     0x25232 / 0x37BD8) - never allocate there.
+//   * 0x9200..0x97FF is the app's private save area (SP pointer at 0x9200/0x9201,
+//     register/stack snapshot at 0x9202..).  Live RAM reads at 0x9200..0xCA53
+//     are all zero on the stock EY-007A firmware.
+//   * 0x9800..0xA7FF is the app stack window (SP starts at 0xA7FE, grows down).
+//   * 0xA800..0xC9FF is the globals + heap window, ending before SB2.
+//   * SB2 = 0xCA54..0xE253 (build.cpp runtime_for, docs/DEV92B_PORT.md); above
+//     it the firmware keeps live data and its stack (observed SP 0xECB4 in the
+//     idle loop at 0x611A), so the whole 0xE254..0xEFFF band is excluded.
+//   * SFRs 0xF000..0xF04F and 0xF220..0xF224, SB1 0xF800..0xFFFF, plus the
+//     three immutable singletons are hardware-owned.
+// rom_seg = 5: the app is installed in the 0x5xxxx ROM window (the 880 logical
+// segment used by template_cwapp_880.asm), so ROM tables need DSRI #5.  It also
+// enables the exit()/preserve() builtins, which is the point of this target.
+const Target TARGET_CWAPP_CWII{
+    "cwapp_cwii", "ML620909", "template_cwapp_880.asm", 0x9000, 0x9000,
+    0xA800, 0xCA00, 2, 5, 64, "nX-U8/100", 0,
+    {{0x9000, 0x91FF}, {0x9200, 0x97FF}, {0x9800, 0xA7FF}, {0xCA54, 0xE253},
+     {0xE254, 0xEFFF}, {0xF000, 0xF04F}, {0xF220, 0xF224}, {0xF800, 0xFFFF},
+     {0xF0C3, 0xF0C3}, {0xF0D1, 0xF0D1}, {0xF310, 0xF310}},
+    {{0xA800, 0xC9FF}}};
 // cwapp RAM exclusion map (inclusive).  The eight forbidden ranges and the three
 // immutable single addresses come from the fx-580VN X firmware/OS contract; the
 // two guide-unmapped spans are excluded conservatively (peek/poke there faults).
@@ -59,7 +85,8 @@ const std::string DEFAULT_TARGET = [] {
     return std::string(e && *e ? e : "cwii");
 }();
 
-static const char* const MODELS = "580, 880, cwapp, cwreloc, cwreloc1, cy23d, fwnx";
+static const char* const MODELS =
+    "580, 880, cwapp, cwapp_cwii, cwreloc, cwreloc1, cy23d, fwnx";
 
 std::optional<std::string> canonical(const std::string& name) {
     std::string key;
@@ -69,6 +96,8 @@ std::optional<std::string> canonical(const std::string& name) {
     }
     static const std::unordered_map<std::string, std::string> ALIASES = {
         {"580", "cw"}, {"cw", "cw"}, {"880", "cwii"}, {"cwii", "cwii"}, {"cwapp", "cwapp"},
+        {"cwappcwii", "cwapp_cwii"}, {"cwapp880", "cwapp_cwii"}, {"880app", "cwapp_cwii"},
+        {"cwapp_cwii", "cwapp_cwii"},
         {"cwreloc", "cwreloc"}, {"cwreloc1", "cwreloc1"}, {"cy23d", "cy23d"},
         {"cy23dcwapp", "cy23d"}, {"fwnx", "fwnx"}, {"fw", "fwnx"}};
     auto it = ALIASES.find(key);
@@ -85,6 +114,7 @@ const Target& get_target(const std::string& t) {
     if (*name == "cy23d") return TARGET_CY23D;
     if (*name == "cwii") return TARGET_CWII;
     if (*name == "cwapp") return TARGET_CWAPP;
+    if (*name == "cwapp_cwii") return TARGET_CWAPP_CWII;
     if (*name == "fwnx" || *name == "fw") return TARGET_FW;
     throw std::runtime_error(fmt("unknown target '%s' (use %s)", t.c_str(), MODELS));
 }
@@ -251,10 +281,14 @@ std::string select_sections(const std::string& src, const Target& target) {
     // Relocation targets emit the same origin-0 image as `cw`; their source
     // sections are therefore `for cw`. Derive that instead of hardcoding a
     // per-ROM address or requiring duplicate `#for` sections.
+    const bool cwii_app = target.name == "cwapp_cwii";
     const std::string section_name =
-        (target.name == "cwreloc" || target.name == "cwreloc1") ? std::string("cw") : target.name;
+        (target.name == "cwreloc" || target.name == "cwreloc1") ? std::string("cw")
+        : cwii_app                                               ? std::string("cwii")
+                                                                : target.name;
 
-    if (!declared.empty() && !contains(declared, section_name) && !has_all)
+    if (!declared.empty() && !contains(declared, section_name) &&
+        !(cwii_app && contains(declared, "cwapp")) && !has_all)
         throw SectionError(fmt("this file has no 'for %s' section (it has: %s)",
                                target.name.c_str(), join(declared, ", ").c_str()));
 
@@ -266,7 +300,10 @@ std::string select_sections(const std::string& src, const Target& target) {
             if (!active)
                 for (const auto& n : sl.names) {
                     auto c = canonical(n);
-                    if (c && *c == section_name) { active = true; break; }
+                    if (c && (*c == section_name || (cwii_app && *c == "cwapp"))) {
+                        active = true;
+                        break;
+                    }
                 }
             out.push_back("");
         } else if (sl.kind == 's') {

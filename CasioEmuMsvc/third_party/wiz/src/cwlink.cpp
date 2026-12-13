@@ -15,6 +15,7 @@
 #include "common.hpp"
 #include "cpre.hpp"
 #include "cwmode.hpp"
+#include "font6x8.hpp"
 #include "patch.hpp"
 
 namespace wiz {
@@ -262,10 +263,198 @@ bool parse_cwapplink_manifest(const std::string& manifest_path, std::vector<Cwap
     return true;
 }
 
+// ------------------------------------------------------------------ fx-92B
+// A CWII cwapp is NOT a flat #for 880 image: the image replaces the whole
+// rom.bin, so there is no firmware to return to.  The 92B's proven invocation
+// path is a cwmode-appended mode (docs/DEV92B_EXIT_TO_MENU.md).  Everything
+// below is discovered from the ROM bytes by cwmode::analyze(): code_end, main
+// hook, mode count, mode/string tables.  No 92B address is hardcoded here.
+static cwmode::Image blank_image(int w, int h) {
+    cwmode::Image im;
+    im.width = w;
+    im.height = h;
+    im.rgba.assign((size_t)w * h * 4, 255);
+    return im;
+}
+
+// Render a mode label with the original 6x8 Wiz font into the 64x13 mono
+// bitmap the 880/92B menu stores (dark pixels are ink, packed_set4 turns them
+// into 1 bits).  The text comes from #cwapp N "..." in the source.
+static cwmode::Image render_880_label(const std::string& text) {
+    cwmode::Image im = blank_image(64, 13);
+    const int name_w = (int)text.size() * 6;
+    int x0 = (64 - name_w) / 2;
+    if (x0 < 0) x0 = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        unsigned char ch = (unsigned char)std::toupper((unsigned char)text[i]);
+        if (ch < 32 || ch > 126) ch = '?';
+        const unsigned char* glyph = FONT6X8 + (ch - 32) * 8;
+        for (int y = 0; y < 8; y++) {
+            for (int x = 0; x < 6; x++) {
+                const int px = x0 + (int)i * 6 + x;
+                const int py = 2 + y;
+                if (px < 0 || px >= 64 || py < 0 || py >= 13) continue;
+                if (!(glyph[y] & (0x80 >> x))) continue;
+                unsigned char* p = &im.rgba[(size_t)py * 64 * 4 + (size_t)px * 4];
+                p[0] = p[1] = p[2] = 0;
+            }
+        }
+    }
+    return im;
+}
+
+static bool erased_range(const std::vector<uint8_t>& rom, uint32_t at, uint32_t n) {
+    if ((uint64_t)at + n > rom.size()) return false;
+    for (uint32_t i = 0; i < n; i++)
+        if (rom[(size_t)at + i] != 0xFF) return false;
+    return true;
+}
+
+CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
+                                     const std::vector<uint8_t>& base_rom, bool force) {
+    CwappLinkResult out;
+    out.error_file = manifest_path;
+    std::vector<CwappLinkEntry> entries;
+    std::string parse_error;
+    int parse_line = 0;
+    if (!parse_cwapplink_manifest(manifest_path, entries, parse_error, parse_line)) {
+        out.error = parse_error;
+        out.error_line = parse_line;
+        return out;
+    }
+    if (base_rom.size() < 0x60000) {
+        out.error = fmt("the base ROM is %zu bytes; a fx-92B cwapp needs a CWII "
+                        "image of at least 393216 bytes (pass --rom)",
+                        base_rom.size());
+        return out;
+    }
+    const cwmode::Analysis a = cwmode::analyze(base_rom, cwmode::Model::Cw880);
+    if (!a.ok) {
+        out.error = "not a known CWII firmware: " + a.error;
+        return out;
+    }
+
+    uint32_t code_base = a.code_end;
+    if (code_base & 1) code_base++;
+    struct Prepared92 {
+        CwappLinkApp app;
+        std::vector<uint8_t> block;
+        cwmode::Image label;
+    };
+    std::vector<Prepared92> prepared;
+    uint32_t cursor = code_base;
+    for (const CwappLinkEntry& e : entries) {
+        Prepared92 p;
+        p.app.path = e.path;
+        p.app.line = e.line;
+        try {
+            BuildResult built = build_path(e.path, "cwapp_cwii", "", code_base, nullptr).r;
+            if (!built.cwapp) {
+                out.error = "not a #cwapp source: add '#for 880' and '#cwapp'";
+                out.error_file = e.path;
+                return out;
+            }
+            auto sym = built.syms.find("_APP");
+            if (sym == built.syms.end()) {
+                out.error = "the compiled app has no _APP entry symbol";
+                out.error_file = e.path;
+                return out;
+            }
+            p.app.entry = (uint32_t)sym->second;
+            auto ret = built.syms.find("__cwapp_return");
+            if (ret != built.syms.end())
+                out.summary.push_back(fmt("  __cwapp_return  %05X (breakpoint for exit proof)",
+                                          (uint32_t)ret->second));
+            p.app.text = built.cwapp_text;
+            if (p.app.text.empty()) p.app.text = basename_of(e.path);
+            if (built.rom.size() <= code_base) {
+                out.error = "the compiled app has no code at its ORG";
+                out.error_file = e.path;
+                return out;
+            }
+            p.block.assign(built.rom.begin() + code_base, built.rom.end());
+            p.app.size = (uint32_t)p.block.size();
+            p.app.base = code_base;
+            p.label = render_880_label(p.app.text);
+        } catch (const std::exception& ex) {
+            out.error = ex.what();
+            out.error_file = e.path;
+            out.error_line = e.line;
+            return out;
+        }
+        if (cursor + p.app.size >= a.window) {
+            out.error = fmt("the project does not fit: %s needs %u bytes from %05X",
+                            basename_of(e.path).c_str(), p.app.size, cursor);
+            out.error_file = e.path;
+            return out;
+        }
+        cursor += p.app.size;
+        if (cursor & 1) cursor++;
+        prepared.push_back(std::move(p));
+    }
+
+    // Verify the app slots are erased BEFORE patching.  cwmode::patch re-runs
+    // its signature analysis on the ROM it is given, so installing the app code
+    // first would hide the 0xFF run that marks the first free byte.  Patch the
+    // pristine image, then copy the app blocks into the result.
+    for (const Prepared92& p : prepared) {
+        if (!force && !erased_range(base_rom, p.app.base, p.app.size)) {
+            out.error = fmt("%05X is not free flash (not 0xFF); use --force", p.app.base);
+            out.error_file = p.app.path;
+            return out;
+        }
+    }
+
+    // 0xE1 is the mode id the verified 92B hybrid used; it is absent from the
+    // stock EY-007A dispatcher comparisons (03,0D,0E,45,4A,4F,88,B0 at 0x34ACE).
+    for (size_t i = 0; i < prepared.size(); i++)
+        prepared[i].app.mode_code = (uint8_t)(0xE1 + i);
+    std::vector<cwmode::ModeSpec> modes;
+    const cwmode::Image icon = cwmode::prepare_mode_icon(blank_image(64, 16),
+                                                         cwmode::Model::Cw880);
+    for (const Prepared92& p : prepared) {
+        cwmode::ModeSpec m;
+        m.code = p.app.mode_code;
+        m.icon = icon;
+        m.text_images = {p.label, p.label};
+        m.entry = p.app.entry;
+        modes.push_back(std::move(m));
+    }
+    cwmode::Options opt;
+    opt.model = cwmode::Model::Cw880;
+    opt.at = cursor;
+    opt.force = force;
+    cwmode::PatchResult pr = cwmode::patch(base_rom, modes, opt);
+    if (!pr.ok) {
+        out.error = "cwmode patch failed: " + pr.error;
+        return out;
+    }
+    for (const auto& span : pr.changed) out.changed.push_back(span);
+    for (const auto& line : pr.log) out.summary.push_back("  " + line);
+    std::vector<uint8_t> rom = std::move(pr.rom);
+    for (const Prepared92& p : prepared) {
+        std::memcpy(rom.data() + p.app.base, p.block.data(), p.block.size());
+        out.changed.push_back({p.app.base, p.app.base + p.app.size});
+        out.summary.push_back(fmt("  slot 1  %-8s entry %05X %5u bytes  %s", p.app.text.c_str(),
+                                  p.app.entry, p.app.size, basename_of(p.app.path).c_str()));
+        out.apps.push_back(p.app);
+    }
+    out.rom = std::move(rom);
+    out.ok = true;
+    return out;
+}
+
 CwappLinkResult build_cwapplink(const std::string& manifest_path,
                                 const std::vector<uint8_t>& base_rom, bool force) {
     CwappLinkResult out;
     out.error_file = manifest_path;
+
+    // A CWII-sized base ROM with matching fx-880BTG/92B signatures takes the
+    // dedicated 92B cwapp path.  The 580 path below is untouched byte-for-byte.
+    if (base_rom.size() >= 0x60000) {
+        const cwmode::Analysis probe = cwmode::analyze(base_rom, cwmode::Model::Cw880);
+        if (probe.ok) return build_cwapplink_cwii(manifest_path, base_rom, force);
+    }
 
     std::vector<CwappLinkEntry> entries;
     std::string parse_error;

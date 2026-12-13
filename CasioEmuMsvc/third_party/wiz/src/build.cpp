@@ -261,6 +261,54 @@ static const char* kCwappReturnExtra =
     "    bl 2AD4CH\n"
     "    pop pc\n";
 
+// fx-92B Secondaire (CWII / nX-U8/100) clean return.  This is NOT the 580
+// kCwappReturnExtra with the addresses swapped: the 580's `bl 2AD4CH` is a
+// mode-menu dispatcher there, but disassembly of the stock EY-007A ROM shows
+// 0x2AD4C is an unrelated linked-list walk (`mov er6,er8; mov er0,er8;
+// bl f_a640; ...`), so calling it would corrupt firmware state.  On the 92B the
+// cwmode dispatcher invokes a mode with `BL <entry>` and its next instruction
+// is `B <main_hook+4>` (0x34AF2 here), which enters the firmware main loop and
+// repaints the native menu (proved in docs/DEV92B_EXIT_TO_MENU.md).  Therefore
+// the only correct handoff is to restore the saved state and POP PC back into
+// that dispatcher - no firmware call and no D111/D113 pokes (those are 580
+// mode ids).  Save pointer/area addresses come from TARGET_CWAPP_CWII's map.
+static const char* kCwappReturnCwii =
+    "; cwapp_cwii: restore the firmware state and return to the cwmode dispatcher.\n"
+    "__cwapp_return:\n"
+    "    l r0, 9200h\n"
+    "    l r1, 9201h\n"
+    "    mov er4, #0\n"
+    "    cmp er0, er4\n"
+    "    bne __cwapp_return_go\n"
+    "    b __cwapp_reset\n"
+    "__cwapp_return_go:\n"
+    "    mov er8, er0\n"
+    "    mov r2, #002h\n"
+    "    mov r3, #092h\n"
+    "    mov r4, #0\n"
+    "    mov r5, #0F0h\n"
+    "__cwapp_return_loop:\n"
+    "    cmp er0, er4\n"
+    "    beq __cwapp_return_pop\n"
+    "    l r6, [er2]\n"
+    "    st r6, [er0]\n"
+    "    add er0, #1\n"
+    "    add er2, #1\n"
+    "    b __cwapp_return_loop\n"
+    "__cwapp_return_pop:\n"
+    "    mov sp, er8\n"
+    "    pop er14\n"
+    "    pop er12\n"
+    "    pop er10\n"
+    "    pop er8\n"
+    "    pop er6\n"
+    "    pop er4\n"
+    "    pop er2\n"
+    "    pop er0\n"
+    "    pop psw\n"
+    "    bl __restore_preserved\n"
+    "    pop pc\n";
+
 static bool is_cwapp_target(const Target& t){ return t.name == "cwapp" || t.name == "cwapp_cwii"; }
 
 // Routines that cannot live in the one shared copy: each app has its own
@@ -298,7 +346,8 @@ std::string runtime_for(const Target& target, bool extra_app, bool preserve_runt
     out.push_back(fmt("_ROWS EQU %d", target.rows));  // pixel() ignores y >= _ROWS
     // Drawing targets the shadow buffer (SB2); render() copies it to the LCD (SB1).
     out.push_back(fmt("_SB1 EQU %s", "0F800H"));
-    out.push_back(fmt("_SB2 EQU %s", target.name == "cwii" ? "0CA54H" : "0DDD3H"));
+    out.push_back(fmt("_SB2 EQU %s", (target.name == "cwii" || target.name == "cwapp_cwii")
+                                         ? "0CA54H" : "0DDD3H"));
     bool in_perapp = false;
     for (const std::string& raw : split(text, '\n')) {
         std::string label = column0_label(raw);
@@ -319,7 +368,9 @@ std::string runtime_for(const Target& target, bool extra_app, bool preserve_runt
     }
     // Shared mode emits only the pure helpers; the return path is per-app.
     if (part != RuntimePart::Shared && is_cwapp_target(target)) {
-        const std::string block = extra_app ? kCwappReturnExtra : kCwappReturnLegacy;
+        const std::string block = target.name == "cwapp_cwii"
+                                      ? kCwappReturnCwii
+                                      : (extra_app ? kCwappReturnExtra : kCwappReturnLegacy);
         for (const std::string& line : split(block, '\n')) out.push_back(line);
     }
     return join(out, "\n");
@@ -370,16 +421,19 @@ static void validate_preserve_ranges(const std::vector<PreserveRange>& ranges,
     unsigned long total = 0;
     for (size_t i = 0; i < ranges.size(); i++) {
         const PreserveRange& r = ranges[i];
-        if (r.addr < 0xD000ul || r.addr > 0xFFFFul || r.len == 0 ||
+        const unsigned long ram_lo = tg.name == "cwapp_cwii" ? 0x9000ul : 0xD000ul;
+        const unsigned long save_lo = tg.name == "cwapp_cwii" ? 0x9200ul : 0xE5D3ul;
+        const unsigned long save_hi = tg.name == "cwapp_cwii" ? 0x97FFul : 0xE7FFul;
+        if (r.addr < ram_lo || r.addr > 0xFFFFul || r.len == 0 ||
             r.addr + r.len - 1 > 0xFFFFul)
             throw CompileError(fmt("#preserve range %lu+%lu is outside cwapp RAM "
-                                   "0xD000..0xFFFF", r.addr, r.len),
+                                   "0x%04lX..0xFFFF", r.addr, r.len, ram_lo),
                                r.line, 0, "use #preserve 0xD111 2 with a 16-bit address",
                                "build.preserve-range");
         const unsigned long end = r.addr + r.len - 1;
-        if (r.addr <= 0xE7FFul && end >= 0xE5D3ul)
+        if (r.addr <= save_hi && end >= save_lo)
             throw CompileError(fmt("#preserve range %04lX..%04lX overlaps the cwapp "
-                                   "save area 0xE5D3..0xE7FF", r.addr, end),
+                                   "save area 0x%04lX..0x%04lX", r.addr, end, save_lo, save_hi),
                                r.line, 0, "choose an address outside the saved stack",
                                "build.preserve-save-area");
         for (size_t j = 0; j < i; j++) {
@@ -409,7 +463,11 @@ static BuildResult finish(const std::string& body, const std::map<std::string, i
     // multiple allocation windows it uses whatever remains in the window the
     // allocator ended in (never crossing a reserved window such as cwapp's
     // E9D4-ED89 stack/injection scratch). Legacy targets keep the old ceiling.
-    int lo = heap_lo < 0xE820 ? 0xE820 : heap_lo;
+    // The 580 cwapp keeps its historical 0xE820 floor.  cwapp_cwii uses its own
+    // globals window (0xA800..), so a small program must not be pushed up into
+    // the 580 floor.  Non-cwapp targets are unchanged byte-for-byte.
+    const int heap_floor = is_cwapp_target(tg) ? tg.var_base : 0xE820;
+    int lo = heap_lo < heap_floor ? heap_floor : heap_lo;
     int hi = -1;
     if (!tg.alloc_windows.empty()) {
         for (const auto& w : tg.alloc_windows) {
@@ -544,7 +602,7 @@ static int extra_cwapp_line(const std::string& src) {
 BuildResult build_source(const std::string& src, const std::string& target,
                          const std::string& path, uint32_t org) {
     const Target& tg = get_target(target.empty() ? DEFAULT_TARGET : target);
-    const int extra_line = tg.name == "cwapp" ? extra_cwapp_line(src) : 0;
+    const int extra_line = is_cwapp_target(tg) ? extra_cwapp_line(src) : 0;
     if (extra_line > 0) {
         throw CompileError(
             "the '#cwapp <slot> <text> <icon> <selected>' form is CWiz only",
@@ -555,11 +613,11 @@ BuildResult build_source(const std::string& src, const std::string& target,
     std::string selected = select_sections(expand_wiz_imports(src, target, path), tg);
     WizResult r = compile_to_asm(selected, tg);
     const bool preserve_used =
-        tg.name == "cwapp" && (selected.find("preserve(") != std::string::npos ||
-                               selected.find("restore_preserved(") != std::string::npos);
+        is_cwapp_target(tg) && (selected.find("preserve(") != std::string::npos ||
+                                selected.find("restore_preserved(") != std::string::npos);
     BuildResult res = finish(r.asm_body, r.variables, tg, org, false, {}, preserve_used,
                              r.heap_lo);
-    res.cwapp = tg.name == "cwapp";
+    res.cwapp = is_cwapp_target(tg);
     return res;
 }
 
@@ -611,7 +669,7 @@ BuildResult build_cwiz(const std::string& src, const std::string& target,
         pp.text.find("restore_preserved(") != std::string::npos;
     BuildResult res = finish(r.asm_body, vars, tg, org, pp.cwapp_extra, pp.preserve,
                              preserve_used, r.heap_lo, shared);
-    res.cwapp = tg.name == "cwapp";
+    res.cwapp = is_cwapp_target(tg);
     res.slot = pp.slot;
     res.cwapp_extra = pp.cwapp_extra;
     res.cwapp_slot = pp.cwapp_extra ? pp.cwapp_slot : pp.slot;

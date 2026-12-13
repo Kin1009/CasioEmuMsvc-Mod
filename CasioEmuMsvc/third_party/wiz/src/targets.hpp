@@ -57,6 +57,9 @@ inline bool overlaps_immutable_sfr(int addr, int bytes) {
 extern const Target TARGET_CWII;
 extern const Target TARGET_CW;
 extern const Target TARGET_CWAPP;
+// cwapp_cwii: the genuine #cwapp firmware-app target for the fx-92B Secondaire
+// (CWII / ML620909 / nX-U8/100). rom_seg = 5 enables exit()/preserve() and
+// selects DSRI #5 for ROM tables; the RAM map is documented in targets.cpp.
 extern const Target TARGET_CWAPP_CWII;
 // cwreloc1: origin-0 image relocated into bank 1 (CY-23D cwapps). Derived
 // from cwreloc; only the ROM data segment differs, so `_rpeek` emits DSRI #1.

@@ -63,6 +63,12 @@ struct CwappLinkResult {
 CwappLinkResult build_cwapplink(const std::string& manifest_path,
                                 const std::vector<uint8_t>& base_rom, bool force);
 
+// The fx-92B Secondaire / CWII variant.  `base_rom` must be a CWII firmware
+// image whose cwmode signatures are found; all patch addresses are discovered
+// from it.  build_cwapplink() dispatches here automatically for such a ROM.
+CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
+                                     const std::vector<uint8_t>& base_rom, bool force);
+
 // Build one source that uses the extra `#cwapp <slot> <text> <icon> <selected>`
 // form.  Used by wizc/wizrun and the debugger for a single app.
 CwappLinkResult build_cwapp_single(const std::string& source_path,

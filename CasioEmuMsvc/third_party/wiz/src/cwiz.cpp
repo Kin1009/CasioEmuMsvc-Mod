@@ -2984,6 +2984,9 @@ static std::vector<NodeP> select_prelude(const NodeP& user_prog, const NodeP& pr
     }
     std::set<std::string> used = referenced_names(user_prog);
     if (force_f4_tables) {
+        // `#patch addf4table`: these live in prelude_source() but are only
+        // pulled in on demand via *_cw helpers / normalizeText().  Add them as
+        // roots so a trivial program can still carry the F4xx glyph tables.
         used.insert("_cw_font_vn");
         used.insert("_vn_f4_cps");
         used.insert("_vn_f4_codes");
@@ -4429,7 +4432,10 @@ public:
         // runtime.asm's `;@seg` helpers (pulled in when rom_seg != 0) reference
         // _ROMSEG, which the cwapp boot template defines.  cwreloc uses the
         // origin-0 cw template, so define it here, ahead of the runtime block.
-        if (target.name == "cwreloc")
+        // Both cwapp templates define _ROMSEG themselves; emitting it here as
+        // well produced a duplicate EQU.  cwreloc/cy23d use the plain cw
+        // template, so they still need the definition ahead of the runtime.
+        if (target.rom_seg && !is_cwapp_target(target.name))
             lines.push_back(fmt("_ROMSEG EQU %d", target.rom_seg));
         label("__wiz_entry");
         // The firmware target has no linked CWiz runtime. Its startup code is
