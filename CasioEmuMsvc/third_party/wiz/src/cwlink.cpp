@@ -307,6 +307,18 @@ static cwmode::Image render_880_label(const std::string& text) {
     return im;
 }
 
+// Optional 64x13 label bitmap next to the source file: <source>.label.png.
+// Lets a CWII cwapp use the calculator's real CW Text font instead of the
+// built-in 6x8 uppercase renderer.
+static bool load_sidecar_label(const std::string& source_path, cwmode::Image& image,
+                               std::string* error) {
+    std::error_code ec;
+    std::filesystem::path path(source_path);
+    path.replace_extension(".label.png");
+    if (!std::filesystem::exists(path, ec)) return false;
+    return cwmode::load_image(path.string(), image, *error);
+}
+
 static bool erased_range(const std::vector<uint8_t>& rom, uint32_t at, uint32_t n) {
     if ((uint64_t)at + n > rom.size()) return false;
     for (uint32_t i = 0; i < n; i++)
@@ -434,6 +446,10 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
             p.app.size = (uint32_t)p.block.size();
             p.app.base = code_base;
             p.label = render_880_label(p.app.text);
+            std::string label_error;
+            if (load_sidecar_label(e.path, p.label, &label_error)) {
+                // sidecar label wins; an unreadable one keeps the default
+            }
         } catch (const std::exception& ex) {
             out.error = ex.what();
             out.error_file = e.path;
@@ -626,6 +642,10 @@ CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
             p.app.size = (uint32_t)p.block.size();
             p.app.base = code_base;
             p.label = render_880_label(p.app.text);
+            std::string label_error;
+            if (load_sidecar_label(e.path, p.label, &label_error)) {
+                // sidecar label wins; an unreadable one keeps the default
+            }
         } catch (const std::exception& ex) {
             out.error = ex.what();
             out.error_file = e.path;
