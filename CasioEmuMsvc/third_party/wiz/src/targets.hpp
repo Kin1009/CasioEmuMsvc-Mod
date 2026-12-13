@@ -94,6 +94,16 @@ struct SectionError : std::runtime_error {
     explicit SectionError(const std::string& m) : std::runtime_error(m) {}
 };
 
+// Resolve the target a source asks for.  The only source spelling for a
+// firmware app is `#cwapp` after `#for 580` (fx-580VN X) or after `#for 880` /
+// `#for cwii` (CWII family).  For a CWII app this returns `cwapp_cwii` by
+// default, or `cwapp_880plus` when `rom` is supplied and carries FY-523A
+// signatures.  Returns "" when the source declares no `#cwapp`.
+// Drivers may use this for source auto-selection; an explicit `--target
+// cwapp_cwii` / `cwapp_880plus` still takes precedence over it.
+std::string cwapp_target_for_source(const std::string& src,
+                                   const std::vector<uint8_t>* rom = nullptr);
+
 std::vector<std::string> declared_targets(const std::string& src);
 std::string select_sections(const std::string& src, const Target& target);
 

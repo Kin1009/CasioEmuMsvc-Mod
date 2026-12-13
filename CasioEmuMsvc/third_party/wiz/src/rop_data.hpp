@@ -192,11 +192,49 @@ static const char ROP_DB_580[] = R"ROPDB(
 0947E render.ddd4
 09848 render_bitmap
 09D34 memzero
+# --- community/forum gadgets, fx-580VN X (verified against the forum ROP dump) ---
+# The 4-word keytable ABI (key, marker, param, adr_of[-62] target) needs the
+# 1C2C0 dispatch reader and the sp=er4,+32h pivot below.  Register them in the
+# 580 table: putting them in ROP_DB_880 makes every 580 keytable4 fail with E102.
+2045C pop xr4,pop xr12
+2B2BA memcpy_auto_jmp;memcpy_auto_jump
+1939E sp = er4,sp += 32h,pop xr4,pop qr8
+27738 buffer_to_input
+1216A pop er0,pop pc
+0A102 setsfr.mode15
+0A500 BL line_print
+0A120 BL lcd_write
+0A746 b LEAVE
+0A1D0 bal brk
+135B4 pop er8,pop xr4,pop pc
+1D80E pop er12,pop pc
+1446C calc_helper_branch
+14478 calc_helper_tail
+1E57E BL memcpy,add sp,+2
+1536E BL f_14468,pop pc
+28D7A glyph_lookup_smallfont
+2F204 set_font_size
+2E7D0 st r2,[er0]
+0C3A8 ptr_inc
+203C8 strcpy_loop_helper
+0A058 ei,rt
+0D512 [er10]=er0,er0=0,pop er10
+0E254 [er8+5]+=1,pop er8
+27C10 num_to_str_bl
+2787E num_format_core
+25C1A os_getkeycode
+2F5E8 getkeycode_call
 26086 reset_routine
 24BD6 get_string_constant
 08C0C fill_screen
 08F02 str_decompress_print
 09F3C delay
+19536 verify_eq
+195C0 verify_ne
+19516 verify_gt
+19526 verify_lt
+194F6 verify_ge
+19506 verify_le
 0A1CE _start
 293D8 main
 09440 buf1_to_buf2

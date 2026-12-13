@@ -44,7 +44,7 @@ const std::vector<DirectiveInfo> kDirectives = {
     {"for", DirectiveArg::Targets, DirectiveContext::Preprocess, "preproc.directive-argument",
      "#for 580, 880 - select the target section"},
     {"cwapp", DirectiveArg::None, DirectiveContext::Preprocess, "preproc.directive-order",
-     "#cwapp - compile as the fx-580VN X firmware app (after #for 580)"},
+     "#cwapp - firmware app after #for 580 (fx-580VN X) or #for 880 / #for cwii (CWII)"},
     {"slot", DirectiveArg::Slot, DirectiveContext::Preprocess, "preproc.directive-argument",
      "#slot 1..12 - menu slot for a #cwapp build"},
     {"cwapp-replace", DirectiveArg::SlotOrNone, DirectiveContext::Preprocess,
@@ -248,10 +248,10 @@ bool canonical_target_name(const std::string& text, std::string& out) {
         out = "cy23d";
         return true;
     }
-    if (key == "cwappcwii" || key == "cwapp880" || key == "880app" || key == "cwapp_cwii") {
-        out = "cwapp_cwii";
-        return true;
-    }
+    // The CWII app target ids (cwapp_cwii / cwapp_880plus) are CLI-only.  No
+    // source section may name them: `#for 880` / `#for cwii` followed by
+    // `#cwapp` selects the app target.  cpre.cpp reports the legacy spellings
+    // with the canonical hint instead of canonicalising them.
     return false;
 }
 

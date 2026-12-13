@@ -326,6 +326,41 @@ static bool erased_range(const std::vector<uint8_t>& rom, uint32_t at, uint32_t 
     return true;
 }
 
+// The CWII MMU (CasioEmuMsvc MMU::ReadCode, HW_CLASSWIZ_II) refuses to execute
+// code addresses in segment 5 whose offset is >= 0xE000: they read as 0xFFFF
+// (BRK), which vectors to a `B $` halt.  A #cwapp whose first-free-flash base
+// is high (FY-523A: 0x5C812) therefore only has 0x17EE bytes of executable
+// segment-5 flash, regardless of the larger 0x60000 patch window.  Oversized
+// apps are relocated to segment 6 at 0x60000, which the same MMU maps in full;
+// stock 92B and FY-523A images leave that region blank (0x00 or 0xFF).
+constexpr uint32_t kCwappExecLimit = 0x5E000;
+constexpr uint32_t kCwappHighBase = 0x60000;
+
+static bool reserved_high_flash(const std::vector<uint8_t>& rom, uint32_t at, uint32_t n) {
+    if ((uint64_t)at + n > rom.size()) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t b = rom[(size_t)at + i];
+        if (b != 0xFF && b != 0x00) return false;
+    }
+    return true;
+}
+
+// ROM tables in the installed app are read with a DSRI prefix.  Both CWII app
+// targets use DSRI #5 for their normal 0x5xxxx placement; after relocation to
+// segment 6 the same tables live in bank 6, so retarget the prefix words.
+static size_t retarget_app_dsri(std::vector<uint8_t>& block, uint16_t from, uint16_t to) {
+    size_t n = 0;
+    for (size_t i = 0; i + 1 < block.size(); i += 2) {
+        const uint16_t w = (uint16_t)(block[i] | (block[i + 1] << 8));
+        if (w == from) {
+            block[i] = (uint8_t)(to & 0xFF);
+            block[i + 1] = (uint8_t)(to >> 8);
+            ++n;
+        }
+    }
+    return n;
+}
+
 // fx-92B only: check the compiled app's RAM footprint against the user's
 // exclusion policy before any block is staged.  Globals/locals/preserve are
 // placed by the allocator, which already skips reserved_ram; the runtime heap
@@ -401,6 +436,7 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
         CwappLinkApp app;
         std::vector<uint8_t> block;
         cwmode::Image label;
+        bool relocated = false;
     };
     std::vector<Prepared92> prepared;
     uint32_t cursor = code_base;
@@ -422,6 +458,34 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
                 out.error_line = e.line;
                 return out;
             }
+            if (built.rom.size() <= code_base) {
+                out.error = "the compiled app has no code at its ORG";
+                out.error_file = e.path;
+                return out;
+            }
+            p.block.assign(built.rom.begin() + code_base, built.rom.end());
+            p.app.size = (uint32_t)p.block.size();
+            p.app.base = code_base;
+            if ((uint64_t)code_base + p.app.size > kCwappExecLimit) {
+                // The normal base sits too close to the segment-5 executable
+                // limit.  Rebuild at 0x60000 (segment 6, fully mapped) and
+                // retarget the ROM-table DSRI prefixes from bank 5 to bank 6.
+                built = build_path(e.path, "cwapp_cwii", "", kCwappHighBase, nullptr).r;
+                if (!built.cwapp || built.rom.size() <= kCwappHighBase) {
+                    out.error = "the compiled app has no code at its relocated ORG";
+                    out.error_file = e.path;
+                    return out;
+                }
+                p.block.assign(built.rom.begin() + kCwappHighBase, built.rom.end());
+                p.app.size = (uint32_t)p.block.size();
+                p.app.base = kCwappHighBase;
+                const size_t dsri = retarget_app_dsri(p.block, 0xE305, 0xE306);
+                p.relocated = true;
+                out.summary.push_back(fmt(
+                    "  %s: %u bytes exceed segment-5 executable flash; relocated to "
+                    "%05X (segment 6, %zu DSRI prefixes retargeted to bank 6)",
+                    basename_of(e.path).c_str(), p.app.size, kCwappHighBase, dsri));
+            }
             auto sym = built.syms.find("_APP");
             if (sym == built.syms.end()) {
                 out.error = "the compiled app has no _APP entry symbol";
@@ -437,14 +501,6 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
             if (p.app.text.empty()) p.app.text = basename_of(e.path);
             if (!built.cwapp_icon.empty())
                 p.app.icon = resolve_relative(e.path, built.cwapp_icon);
-            if (built.rom.size() <= code_base) {
-                out.error = "the compiled app has no code at its ORG";
-                out.error_file = e.path;
-                return out;
-            }
-            p.block.assign(built.rom.begin() + code_base, built.rom.end());
-            p.app.size = (uint32_t)p.block.size();
-            p.app.base = code_base;
             p.label = render_880_label(p.app.text);
             std::string label_error;
             if (load_sidecar_label(e.path, p.label, &label_error)) {
@@ -456,14 +512,23 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
             out.error_line = e.line;
             return out;
         }
-        if (cursor + p.app.size >= a.window) {
-            out.error = fmt("the project does not fit: %s needs %u bytes from %05X",
-                            basename_of(e.path).c_str(), p.app.size, cursor);
-            out.error_file = e.path;
-            return out;
+        if (p.relocated) {
+            if ((uint64_t)p.app.base + p.app.size > base_rom.size()) {
+                out.error = fmt("the relocated app does not fit: %s needs %u bytes from %05X",
+                                basename_of(e.path).c_str(), p.app.size, p.app.base);
+                out.error_file = e.path;
+                return out;
+            }
+        } else {
+            if (cursor + p.app.size >= kCwappExecLimit) {
+                out.error = fmt("the project does not fit: %s needs %u bytes from %05X",
+                                basename_of(e.path).c_str(), p.app.size, cursor);
+                out.error_file = e.path;
+                return out;
+            }
+            cursor += p.app.size;
+            if (cursor & 1) cursor++;
         }
-        cursor += p.app.size;
-        if (cursor & 1) cursor++;
         prepared.push_back(std::move(p));
     }
 
@@ -472,8 +537,12 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
     // first would hide the 0xFF run that marks the first free byte.  Patch the
     // pristine image, then copy the app blocks into the result.
     for (const Prepared92& p : prepared) {
-        if (!force && !erased_range(base_rom, p.app.base, p.app.size)) {
-            out.error = fmt("%05X is not free flash (not 0xFF); use --force", p.app.base);
+        const bool blank = p.relocated
+                               ? reserved_high_flash(base_rom, p.app.base, p.app.size)
+                               : erased_range(base_rom, p.app.base, p.app.size);
+        if (!force && !blank) {
+            out.error = fmt("%05X is not %s flash; use --force", p.app.base,
+                            p.relocated ? "reserved (0x00/0xFF)" : "free (0xFF)");
             out.error_file = p.app.path;
             return out;
         }
@@ -597,6 +666,7 @@ CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
         CwappLinkApp app;
         std::vector<uint8_t> block;
         cwmode::Image label;
+        bool relocated = false;
     };
     std::vector<PreparedPlus> prepared;
     uint32_t cursor = code_base;
@@ -618,6 +688,35 @@ CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
                 out.error_line = e.line;
                 return out;
             }
+            if (built.rom.size() <= code_base) {
+                out.error = "the compiled app has no code at its ORG";
+                out.error_file = e.path;
+                return out;
+            }
+            p.block.assign(built.rom.begin() + code_base, built.rom.end());
+            p.app.size = (uint32_t)p.block.size();
+            p.app.base = code_base;
+            if ((uint64_t)code_base + p.app.size > kCwappExecLimit) {
+                // FY-523A's first free flash is 0x5C812, so a large app would
+                // spill past the segment-5 executable limit and BRK into the
+                // firmware's `B $` halt vector.  Relocate to segment 6 and
+                // retarget ROM-table DSRI prefixes to bank 6.
+                built = build_path(e.path, "cwapp_880plus", "", kCwappHighBase, nullptr).r;
+                if (!built.cwapp || built.rom.size() <= kCwappHighBase) {
+                    out.error = "the compiled app has no code at its relocated ORG";
+                    out.error_file = e.path;
+                    return out;
+                }
+                p.block.assign(built.rom.begin() + kCwappHighBase, built.rom.end());
+                p.app.size = (uint32_t)p.block.size();
+                p.app.base = kCwappHighBase;
+                const size_t dsri = retarget_app_dsri(p.block, 0xE305, 0xE306);
+                p.relocated = true;
+                out.summary.push_back(fmt(
+                    "  %s: %u bytes exceed segment-5 executable flash; relocated to "
+                    "%05X (segment 6, %zu DSRI prefixes retargeted to bank 6)",
+                    basename_of(e.path).c_str(), p.app.size, kCwappHighBase, dsri));
+            }
             auto sym = built.syms.find("_APP");
             if (sym == built.syms.end()) {
                 out.error = "the compiled app has no _APP entry symbol";
@@ -633,14 +732,6 @@ CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
             if (p.app.text.empty()) p.app.text = basename_of(e.path);
             if (!built.cwapp_icon.empty())
                 p.app.icon = resolve_relative(e.path, built.cwapp_icon);
-            if (built.rom.size() <= code_base) {
-                out.error = "the compiled app has no code at its ORG";
-                out.error_file = e.path;
-                return out;
-            }
-            p.block.assign(built.rom.begin() + code_base, built.rom.end());
-            p.app.size = (uint32_t)p.block.size();
-            p.app.base = code_base;
             p.label = render_880_label(p.app.text);
             std::string label_error;
             if (load_sidecar_label(e.path, p.label, &label_error)) {
@@ -652,14 +743,23 @@ CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
             out.error_line = e.line;
             return out;
         }
-        if (cursor + p.app.size >= a.canon.window) {
-            out.error = fmt("the project does not fit: %s needs %u bytes from %05X",
-                            basename_of(e.path).c_str(), p.app.size, cursor);
-            out.error_file = e.path;
-            return out;
+        if (p.relocated) {
+            if ((uint64_t)p.app.base + p.app.size > base_rom.size()) {
+                out.error = fmt("the relocated app does not fit: %s needs %u bytes from %05X",
+                                basename_of(e.path).c_str(), p.app.size, p.app.base);
+                out.error_file = e.path;
+                return out;
+            }
+        } else {
+            if (cursor + p.app.size >= kCwappExecLimit) {
+                out.error = fmt("the project does not fit: %s needs %u bytes from %05X",
+                                basename_of(e.path).c_str(), p.app.size, cursor);
+                out.error_file = e.path;
+                return out;
+            }
+            cursor += p.app.size;
+            if (cursor & 1) cursor++;
         }
-        cursor += p.app.size;
-        if (cursor & 1) cursor++;
         prepared.push_back(std::move(p));
     }
 
@@ -667,8 +767,12 @@ CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
     // re-derives code_end from the first 16-byte 0xFF run, so the app blocks
     // must not be copied into the ROM handed to it.
     for (const PreparedPlus& p : prepared) {
-        if (!force && !erased_range(base_rom, p.app.base, p.app.size)) {
-            out.error = fmt("%05X is not free flash (not 0xFF); use --force", p.app.base);
+        const bool blank = p.relocated
+                               ? reserved_high_flash(base_rom, p.app.base, p.app.size)
+                               : erased_range(base_rom, p.app.base, p.app.size);
+        if (!force && !blank) {
+            out.error = fmt("%05X is not %s flash; use --force", p.app.base,
+                            p.relocated ? "reserved (0x00/0xFF)" : "free (0xFF)");
             out.error_file = p.app.path;
             return out;
         }
@@ -746,18 +850,20 @@ CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
         return out;
     }
 
-    if (base_rom.size() != kRomSize) {
+        if (base_rom.size() != kRomSize && base_rom.size() != 0x100000 && base_rom.size() != 0x80000) {
         out.error = fmt("the base ROM is %d bytes; the .cwapplink builder needs a 262144-byte "
-                        "fx-580VN X image (pass --rom)",
+                        "fx-580VN X image or 1048576/524288-byte fx-880BTG image (pass --rom)",
                         (int)base_rom.size());
         return out;
     }
-    const std::string rom_error = validate_580_rom(base_rom, true);
-    if (!rom_error.empty()) {
-        out.error = rom_error;
-        return out;
+    if (base_rom.size() == kRomSize) {
+        const std::string rom_error = validate_580_rom(base_rom, true);
+        if (!rom_error.empty()) {
+            out.error = rom_error;
+            return out;
+        }
     }
-    const cwmode::Analysis base_analysis = cwmode::analyze(base_rom, cwmode::Model::Cw580);
+    const cwmode::Analysis base_analysis = cwmode::analyze(base_rom, base_rom.size() == kRomSize ? cwmode::Model::Cw580 : cwmode::Model::Cw880);
     if (!base_analysis.ok) {
         out.error = base_analysis.error;
         return out;
@@ -1332,17 +1438,20 @@ CwappLinkResult build_single_from_image(const BuildResult& built,
         out.error = "this is a legacy #cwapp source; use patch_menu or the legacy build path";
         return out;
     }
-    if (base_rom.size() != kRomSize) {
-        out.error = fmt("the base ROM is %d bytes; need a 262144-byte fx-580VN X image",
+        if (base_rom.size() != kRomSize && base_rom.size() != 0x100000 && base_rom.size() != 0x80000) {
+        out.error = fmt("the base ROM is %d bytes; the .cwapplink builder needs a 262144-byte "
+                        "fx-580VN X image or 1048576/524288-byte fx-880BTG image (pass --rom)",
                         (int)base_rom.size());
         return out;
     }
-    const std::string rom_error = validate_580_rom(base_rom, true);
-    if (!rom_error.empty()) {
-        out.error = rom_error;
-        return out;
+    if (base_rom.size() == kRomSize) {
+        const std::string rom_error = validate_580_rom(base_rom, true);
+        if (!rom_error.empty()) {
+            out.error = rom_error;
+            return out;
+        }
     }
-    const cwmode::Analysis base_analysis = cwmode::analyze(base_rom, cwmode::Model::Cw580);
+    const cwmode::Analysis base_analysis = cwmode::analyze(base_rom, base_rom.size() == kRomSize ? cwmode::Model::Cw580 : cwmode::Model::Cw880);
     if (!base_analysis.ok) {
         out.error = base_analysis.error;
         return out;

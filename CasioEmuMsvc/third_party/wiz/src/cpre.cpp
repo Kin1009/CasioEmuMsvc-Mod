@@ -19,7 +19,7 @@
 namespace wiz {
 namespace {
 
-static std::string prev_target_for;  // enforce #cwapp only after #for 580
+static std::string prev_target_for;  // enforce #cwapp after #for 580 / 880 / cwii
 
 std::vector<CwizOrigin>& origins() {
     static std::vector<CwizOrigin> v;
@@ -40,6 +40,28 @@ std::string rstrip(const std::string& s) {
     return s.substr(0, n);
 }
 std::string strip(const std::string& s) { return rstrip(lstrip(s)); }
+
+// `cwapp_cwii` / `cwapp_880plus` are internal target ids for `--target` only.
+// A source never spells them: it writes `#cwapp` after `#for 580`, `#for 880`
+// or `#for cwii`.  Keep the hint in one place so the compiler and the linter
+// agree on the wording.
+const char* const kCwappSpellingHint =
+    "write '#cwapp' after '#for 580', '#for 880' or '#for cwii'";
+
+std::string target_key(const std::string& s) {
+    std::string key;
+    for (char c : s) {
+        if (c == ' ' || c == '\t' || c == '-' || c == '_') continue;
+        key += (char)std::tolower((unsigned char)c);
+    }
+    return key;
+}
+
+bool is_internal_cwapp_spelling(const std::string& s) {
+    const std::string key = target_key(s);
+    return key == "cwappcwii" || key == "cwapp880" || key == "880app" ||
+           key == "cwapp880plus" || key == "880plusapp" || key == "cwapp880plusapp";
+}
 
 // The freestanding headers supported by this target.  They are compiled into
 // the binary: the toolchain has no host include path and no libc.
@@ -666,6 +688,13 @@ private:
             return;
         }
 
+        // The internal CWII app target ids are CLI (`--target`) spellings, not
+        // source directives.  Reject them with the canonical source spelling.
+        if (is_internal_cwapp_spelling(name))
+            throw CwizError("#" + name + " is an internal target id, not a source directive; " +
+                                kCwappSpellingHint,
+                            line, 0, kCwappSpellingHint, "preproc.internal-target-id");
+
         // `#cwapp-replace N` is spelled with a hyphen, which ident_char() does
         // not accept, so the generic directive parser above sees name "cwapp"
         // and rest "-replace N".  Handle it before the #cwapp branch.
@@ -826,6 +855,10 @@ private:
                 std::string p = strip(part);
                 if (p.empty()) continue;
                 if (to_lower(p) == "all") { wanted.push_back("all"); continue; }
+                if (is_internal_cwapp_spelling(p))
+                    throw CwizError("#for: '" + p + "' is an internal target id, not a source "
+                                    "section; " + kCwappSpellingHint,
+                                    line, 0, kCwappSpellingHint, "preproc.internal-target-id");
                 std::string canon;
                 if (!canonical_target_name(p, canon))
                     throw CwizError("#for: unknown target '" + p + "'", line, 0,
@@ -843,14 +876,16 @@ private:
             return;
         }
         if (name == "cwapp") {
-            // `#cwapp` valid after `#for 580` or `#for 880`/`cwapp_cwii` (880 CWII port).
+            // `#cwapp` is the only source spelling for a firmware app.  It is
+            // valid after `#for 580` (fx-580VN X) or after `#for 880` / `#for
+            // cwii` (the CWII family); the internal target id is chosen by the
+            // build pipeline, never by the source.
             bool is580 = prev_target_for.find("580") != std::string::npos;
-            bool is880 = prev_target_for.find("880") != std::string::npos || prev_target_for.find("cwapp_cwii") != std::string::npos;
+            bool is880 = prev_target_for.find("880") != std::string::npos;
             if (!is580 && !is880) {
-                throw CwizError("#cwapp requires #for 580 or #for 880/cwapp_cwii before it (found: #for " +
-                                    prev_target_for + ")",
-                                line, 0, "add '#for 580' or '#for 880' before '#cwapp'",
-                                "preproc.directive-order");
+                throw CwizError("#cwapp requires #for 580, #for 880 or #for cwii before it "
+                                "(found: #for " + prev_target_for + ")",
+                                line, 0, kCwappSpellingHint, "preproc.directive-order");
             }
             has_cwapp_ = true;
             preserve_.clear();
@@ -910,34 +945,10 @@ private:
                                     "put the menu name between the slot and the icon paths",
                                     "preproc.directive-argument");
             }
+            // A #patch build compiles the origin-0 blob with the plain cw
+            // template (DSRI bank from the patch target), not the cwapp
+            // firmware runtime.  Its source sections are therefore `for cw`.
             push_out(patch_target_.empty() ? "for cwapp" : "for cw", file, line);
-            return;
-        }
-        if (name == "patch") {
-            std::string terr;
-            std::vector<std::string> toks = split_quoted_args(strip(rest), terr);
-            if (!terr.empty() || toks.empty())
-                throw CwizError("#patch needs at least one token: cwreloc1 or addf4table",
-                                line, 0, "write '#patch cwreloc1' or '#patch addf4table'",
-                                "preproc.directive-argument");
-            for (const std::string& tok : toks) {
-                std::string target;
-                if (canonical_patch_target(tok, target)) {
-                    if (!patch_target_.empty() && patch_target_ != target)
-                        throw CwizError("#patch names two different targets ('" +
-                                            patch_target_ + "' and '" + target + "')", line, 0,
-                                        "keep a single relocation target per source",
-                                        "preproc.directive-conflict");
-                    patch_target_ = target;
-                } else if (is_patch_flag(tok)) {
-                    patch_add_f4_table_ = true;
-                } else {
-                    throw CwizError("#patch: unknown token '" + tok + "'", line, 0,
-                                    "use 'cwreloc1' or 'addf4table'",
-                                    "preproc.directive-argument");
-                }
-            }
-            push_out("", file, line);
             return;
         }
         if (name == "org") {
@@ -945,8 +956,8 @@ private:
             // starts at 0 and a #cwapp image is placed by its patch slot, so
             // here the value is metadata rather than an assembler ORG.
             if (!has_cwapp_)
-                throw CwizError("#org is only meaningful in a #cwapp or #rop source",
-                                line, 0, "add '#cwapp' after '#for 580', or remove '#org'",
+                throw CwizError("#org is only meaningful in a #cwapp or #rop source", line, 0,
+                                std::string(kCwappSpellingHint) + ", or remove '#org'",
                                 "preproc.directive-context");
             unsigned long val = 0;
             std::string err;
@@ -966,6 +977,38 @@ private:
                                 "write #binary \"firmware.bin\"", "preproc.directive-argument");
             binary_path_ = bpath;
             // emit nothing; build_cwiz injects DB directly for fwnx
+            push_out("", file, line);
+            return;
+        }
+        if (name == "patch") {
+            // `#patch cwreloc1` selects the relocation/patch target;
+            // `#patch addf4table` forces the F4xx Vietnamese glyph tables into
+            // the output.  Several tokens on one line or several lines both
+            // work; each token is validated through directives.cpp.
+            std::string terr;
+            std::vector<std::string> toks = split_quoted_args(strip(rest), terr);
+            if (!terr.empty() || toks.empty())
+                throw CwizError("#patch needs at least one token: cwreloc1 or addf4table", line, 0,
+                                "write '#patch cwreloc1' or '#patch addf4table'",
+                                "preproc.directive-argument");
+            for (const std::string& tok : toks) {
+                std::string target;
+                if (canonical_patch_target(tok, target)) {
+                    if (!patch_target_.empty() && patch_target_ != target)
+                        throw CwizError("#patch names two different targets ('" + patch_target_ +
+                                            "' and '" + target + "')",
+                                        line, 0, "keep a single relocation target per source",
+                                        "preproc.directive-conflict");
+                    patch_target_ = target;
+                } else if (is_patch_flag(tok)) {
+                    patch_add_f4_table_ = true;
+                } else {
+                    throw CwizError("#patch: unknown token '" + tok + "'", line, 0,
+                                    "use 'cwreloc1' (ROM relocation) or 'addf4table' "
+                                    "(Vietnamese F4xx glyph tables)",
+                                    "preproc.directive-argument");
+                }
+            }
             push_out("", file, line);
             return;
         }
@@ -1067,8 +1110,8 @@ private:
                                 "preproc.directive-duplicate");
             unsigned long n = 0;
             std::string err;
-            if (!parse_directive_number(rest, n, err) || n < 1 || n > 12)
-                throw CwizError("#slot needs a slot number from 1 to 12" +
+            if (!parse_directive_number(rest, n, err) || n < 1 || n > 24)
+                throw CwizError("#slot needs a slot number from 1 to 12 (14 on CY-23D, up to 24 in a .cwapplink)" +
                                     (err.empty() ? std::string() : " (" + err + ")"),
                                 line, 0, "write '#slot 2'", "preproc.directive-argument");
             slot_ = (int)n;
@@ -1619,6 +1662,8 @@ CwizPreprocessInfo preprocess_cwiz_info(const std::string& src, const std::strin
 }
 
 std::string cwiz_patch_target(const std::string& src, const std::string& file) {
+    // The target only selects predefined macros; "cw" is a neutral choice for
+    // this metadata-only pass (the real pass runs with the selected target).
     return preprocess_cwiz_info(src, file, "cw").patch_target;
 }
 

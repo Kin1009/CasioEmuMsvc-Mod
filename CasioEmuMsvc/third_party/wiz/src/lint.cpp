@@ -647,7 +647,8 @@ size_t assignment_in_condition(const std::string& code) {
 const std::vector<LintRuleInfo>& lint_rules() {
     static const std::vector<LintRuleInfo> rules = {
         {"compile", "the compiler's own syntax and semantic diagnostics"},
-        {"preproc/cwapp-order", "#cwapp must be preceded by #for 580"},
+        {"preproc/cwapp-order",
+         "#cwapp must be preceded by #for 580 (fx-580VN X) or #for 880 / #for cwii (CWII)"},
         {"preproc/slot-order", "#slot is only valid after #cwapp or #patch"},
         {"preproc/slot-range", "#slot must be a number from 1 to 12"},
         {"preproc/duplicate-slot", "a #cwapp section has more than one #slot"},
@@ -708,8 +709,9 @@ std::vector<LintDiagnostic> lint_source(const std::string& source,
                 add(out, LintSeverity::Error, 0, 0, 0, "compile",
                     rsc_error.empty() ? "ROP compilation failed" : rsc_error);
             }
-        } else if (target == "cwapp" || target == "580" || target == "880" || target == "cw" ||
-                   target == "cwii" || target == "fwnx") {
+        } else if (target == "cwapp" || target == "cwapp_cwii" || target == "cwapp_880plus" ||
+                   target == "580" || target == "880" || target == "cw" || target == "cwii" ||
+                   target == "fwnx") {
             if (cwiz) {
                 // A `#patch` source must be compiled with its relocation target
                 // (e.g. cwreloc1), just like the wizc CLI does.  The IDE hands
@@ -768,14 +770,32 @@ std::vector<LintDiagnostic> lint_source(const std::string& source,
             size_t s = p;
             while (p < t.size() && ident_char(t[p])) ++p;
             std::string name = t.substr(s, p - s);
+            // The internal CWII app ids are `--target` values, never source
+            // directives.  Give the same actionable hint as the compiler.
+            std::string internal_key;
+            for (char c : name)
+                if (c != '_' && c != '-')
+                    internal_key += (char)std::tolower((unsigned char)c);
+            const bool internal_id =
+                internal_key == "cwappcwii" || internal_key == "cwapp880" ||
+                internal_key == "880app" || internal_key == "cwapp880plus" ||
+                internal_key == "880plusapp" || internal_key == "cwapp880plusapp";
             if (!name.empty() && !known_directives.count(name)) {
                 std::vector<std::string> candidates(known_directives.begin(), known_directives.end());
                 std::string hit = closest_match(name, candidates);
                 std::string hint =
                     hit.empty() ? std::string() : "did you mean '#" + hit + "'?";
-                add(out, severity_of("preproc/unknown-directive"), (int)i + 1, (int)s + 1,
-                    (int)p + 1, "preproc/unknown-directive",
-                    "unknown directive '#" + name + "'", hint);
+                if (internal_id) {
+                    hint = "write '#cwapp' after '#for 580', '#for 880' or '#for cwii'";
+                    add(out, severity_of("preproc/unknown-directive"), (int)i + 1, (int)s + 1,
+                        (int)p + 1, "preproc/unknown-directive",
+                        "'#" + name + "' is an internal target id, not a source directive; " + hint,
+                        hint);
+                } else {
+                    add(out, severity_of("preproc/unknown-directive"), (int)i + 1, (int)s + 1,
+                        (int)p + 1, "preproc/unknown-directive",
+                        "unknown directive '#" + name + "'", hint);
+                }
             }
             const std::string rest = trim(t.substr(p));
             auto noncanon = [&](const std::string& msg, const std::string& how) {
@@ -905,11 +925,16 @@ std::vector<LintDiagnostic> lint_source(const std::string& source,
                 in_cwapp = false;
                 patch_seen = false;  // a new #for section starts a fresh scope
                 slot_seen = false;
-                if (first != "580" && first != "880" && first != "cwapp" && first != "all")
+                if (first != "580" && first != "880" && first != "cwii" && first != "cwapp" &&
+                    first != "all") {
+                    const bool internal_id = first.find("cwapp") != std::string::npos;
                     add(out, severity_of("preproc/unknown-target"), (int)i + 1, 1,
                         (int)raw.size() + 1, "preproc/unknown-target",
-                        "unknown target '#for " + first + "' (use 580 or 880)",
-                        "write 580 (fx-580VN X) or 880 (fx-880BTG)");
+                        internal_id ? "'#for " + first + "' names an internal target id"
+                                    : "unknown target '#for " + first + "' (use 580, 880 or cwii)",
+                        internal_id ? "write '#for 880' or '#for cwii', then '#cwapp'"
+                                    : "write 580 (fx-580VN X) or 880 / cwii (CWII)");
+                }
             }
         }
         if (t == "----") {
@@ -919,16 +944,19 @@ std::vector<LintDiagnostic> lint_source(const std::string& source,
             slot_seen = false;
         }
         const bool cwapp = cwiz && t.rfind("#cwapp", 0) == 0;
-        if (cwapp && last_for != "580") {
+        // `#cwapp` is the only source spelling: after `#for 580` it is the
+        // fx-580VN X app, after `#for 880` / `#for cwii` it is a CWII app.
+        const bool cwapp_section_ok = last_for == "580" || last_for == "880" || last_for == "cwii";
+        if (cwapp && !cwapp_section_ok) {
             if (!compile_error_lines.count((int)i + 1))
                 add(out, severity_of("preproc/cwapp-order"), (int)i + 1, 1, (int)raw.size() + 1,
                     "preproc/cwapp-order",
-                    "#cwapp needs #for 580 before it" +
+                    "#cwapp needs #for 580, #for 880 or #for cwii before it" +
                         (last_for.empty() ? std::string(" (no target section is active)")
                                           : " (the current section is #for " + last_for + ")"),
-                    "add '#for 580' before '#cwapp'");
+                    "write '#cwapp' after '#for 580', '#for 880' or '#for cwii'");
         }
-        if (cwapp && last_for == "580") {
+        if (cwapp && cwapp_section_ok) {
             in_cwapp = true;
             slot_seen = false;
         }

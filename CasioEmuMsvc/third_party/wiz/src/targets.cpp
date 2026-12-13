@@ -119,6 +119,8 @@ const std::string DEFAULT_TARGET = [] {
     return std::string(e && *e ? e : "cwii");
 }();
 
+// CLI target list.  The internal CWII app ids are `--target` overrides; source
+// only spells `#for 580` / `#for 880` / `#for cwii` plus `#cwapp`.
 static const char* const MODELS =
     "580, 880, cwapp, cwapp_cwii, cwapp_880plus, cwreloc, cwreloc1, cy23d, fwnx";
 
@@ -282,7 +284,74 @@ static std::vector<ScanLine> scan(const std::string& src) {
     return out;
 }
 
+namespace {
+
+// Which firmware-app flavour a source declares.  The source spelling is always
+// `#cwapp`; only the preceding `#for` section distinguishes the 580 from the
+// CWII family.  A CWII app section wins if a file declares more than one.
+enum class CwappFlavour { None, Fx580, Cwii };
+
+CwappFlavour cwapp_flavour(const std::string& src) {
+    CwappFlavour flavour = CwappFlavour::None;
+    std::string last_for;
+    for (const auto& sl : scan(src)) {
+        if (sl.kind != 'h') continue;
+        if (contains(sl.names, "cwapp")) {
+            if (last_for == "cwii")
+                flavour = CwappFlavour::Cwii;
+            else if (flavour == CwappFlavour::None)
+                flavour = CwappFlavour::Fx580;
+            continue;
+        }
+        for (const auto& n : sl.names) {
+            auto c = canonical(n);
+            if (c) {
+                last_for = *c;
+                break;
+            }
+        }
+    }
+    return flavour;
+}
+
+// FY-523A (fx-880BTG PLUS) carries its version string at 0x5FFEE inside the
+// 0x60000-byte code window.  This is a signature probe, not a ROM address
+// constant used for patching: patch addresses are still discovered by cwlink.
+bool rom_is_fy523a(const std::vector<uint8_t>& rom) {
+    if (rom.size() < 0x60000) return false;
+    static const char sig[] = "FY-523A";
+    const size_t hi = 0x60000 < rom.size() ? 0x60000 : rom.size();
+    for (size_t i = 0x5F000; i + sizeof(sig) - 1 <= hi; ++i) {
+        size_t k = 0;
+        for (; k + 1 < sizeof(sig); ++k)
+            if (rom[i + k] != (uint8_t)sig[k]) break;
+        if (k + 1 == sizeof(sig)) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+std::string cwapp_target_for_source(const std::string& src, const std::vector<uint8_t>* rom) {
+    switch (cwapp_flavour(src)) {
+        case CwappFlavour::Cwii:
+            // Default to the fx-92B Secondaire app.  When the caller supplies
+            // the base firmware, an FY-523A ROM selects the 880BTG PLUS app.
+            return (rom && rom_is_fy523a(*rom)) ? "cwapp_880plus" : "cwapp_cwii";
+        case CwappFlavour::Fx580:
+            return "cwapp";
+        default:
+            return "";
+    }
+}
+
 std::vector<std::string> declared_targets(const std::string& src) {
+    // A CWII app source selects the internal cwapp target automatically; the
+    // source itself only carries `#for 880` / `#for cwii` + `#cwapp`.  Returning
+    // the single internal id lets the drivers pick it without a `--target`
+    // flag, while `--target cwapp_cwii` / `cwapp_880plus` stays an override.
+    if (cwapp_flavour(src) == CwappFlavour::Cwii) return {std::string("cwapp_cwii")};
+
     std::vector<std::string> out;
     for (const auto& sl : scan(src)) {
         if (sl.kind != 'h') continue;
