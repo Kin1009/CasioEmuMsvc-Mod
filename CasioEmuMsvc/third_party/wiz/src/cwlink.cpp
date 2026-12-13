@@ -494,7 +494,7 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
                 return out;
             }
         }
-        icon = cwmode::prepare_mode_icon(icon, cwmode::Model::Cw880);
+        icon = cwmode::prepare_mode_icon(icon, cwmode::Model::Cw880, 128, false);
         cwmode::ModeSpec m;
         m.code = p.app.mode_code;
         m.icon = icon;
@@ -690,7 +690,7 @@ CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
                 return out;
             }
         }
-        icon = cwmode::prepare_mode_icon(icon, cwmode::Model::Cw880);
+        icon = cwmode::prepare_mode_icon(icon, cwmode::Model::Cw880, 128, false);
         cwmode::ModeSpec m;
         m.code = p.app.mode_code;
         m.icon = icon;
