@@ -69,6 +69,13 @@ CwappLinkResult build_cwapplink(const std::string& manifest_path,
 CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
                                      const std::vector<uint8_t>& base_rom, bool force);
 
+// The fx-880BTG PLUS / FY-523A variant.  The base ROM must carry the FY-523A
+// signatures; every patch address (mode table, string table, hooks, main hook
+// and first free flash) is discovered from it, never hardcoded.
+// build_cwapplink() dispatches here automatically for such a ROM.
+CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
+                                        const std::vector<uint8_t>& base_rom, bool force);
+
 // Build one source that uses the extra `#cwapp <slot> <text> <icon> <selected>`
 // form.  Used by wizc/wizrun and the debugger for a single app.
 CwappLinkResult build_cwapp_single(const std::string& source_path,

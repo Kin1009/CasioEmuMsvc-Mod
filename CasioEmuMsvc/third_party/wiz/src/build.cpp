@@ -13,9 +13,12 @@
 
 #include "asm.hpp"
 #include "asset_fallback.hpp"
+#include "cwapp_880plus_template.hpp"
 #include "cpre.hpp"
 #include "cwiz.hpp"
 #include "cwx_find.hpp"
+#include "ram_policy.hpp"
+#include "ram_policy_880plus.hpp"
 #include "wiz.hpp"
 
 namespace wiz {
@@ -118,7 +121,13 @@ static bool is_b_main(const std::string& line) {
 
 std::string make_boot(const Target& target, uint32_t org) {
     bool ok = false;
-    std::string t = read_asset(target.tmpl, ok);
+    // The fx-880BTG PLUS template is a compiler header so the new target can be
+    // built from this repository without changing shared .asm data assets.
+    // Its ORG is still replaced below with the signature-discovered code_base.
+    std::string t = target.name == "cwapp_880plus"
+                        ? std::string(kTemplateCwapp880Plus)
+                        : read_asset(target.tmpl, ok);
+    if (target.name == "cwapp_880plus") ok = true;
     if (!ok) throw std::runtime_error("cannot read boot template " + target.tmpl +
                                       " (set WIZ_DATA_DIR or call set_data_dir())");
     t = replace_all(replace_all(t, "\r", ""), "\t", " ");
@@ -309,7 +318,64 @@ static const char* kCwappReturnCwii =
     "    bl __restore_preserved\n"
     "    pop pc\n";
 
-static bool is_cwapp_target(const Target& t){ return t.name == "cwapp" || t.name == "cwapp_cwii"; }
+// fx-880BTG PLUS (FY-523A) clean return.  Derived from the stock ROM and the
+// dispatcher that cwmode generates there, not copied blindly from EY-007A:
+//   * the installed dispatcher at the discovered main hook (0x3D8FC on FY-523A)
+//     calls the mode entry with `BL <_APP>` and its next instruction is
+//     `B <main_hook+4>` (0x3D900 -> main loop at 0x3D8A8); after BL _APP the
+//     generated code emits a short branch back to the compare chain, so a
+//     `POP PC` from the trampoline lands in the dispatcher and then in the
+//     firmware menu loop.  There is no 580-style `bl 2AD4CH` on this ROM:
+//     FY-523A's dispatch reads mode id from RAM 0x91A1 (verified at 0x3D87A /
+//     0x3D88A) and uses a jump table at 0x01A8, so no firmware call and no
+//     D111/D113 pokes are correct here either.
+//   * _APP saves LR first, then PSW/ER0..ER14, and stores the caller's SP at
+//     0x9200/0x9201 with the snapshot at 0x9202.. up to 0xF000.  The observed
+//     firmware SP in the idle loop is 0xECB2, so 0xF000-0xECB2 = 0x34E bytes
+//     fit the save area.  Restoring that snapshot and popping in reverse order
+//     hands control back with the exact firmware register state.
+// The instruction bytes are the same nX-U16/U8 subset as the 92B trampoline;
+// the core string on the target is nX-U16/100 (config.json u16_mode=true).
+static const char* kCwappReturn880Plus =
+    "; cwapp_880plus (FY-523A): restore firmware state, POP PC to dispatcher.\n"
+    "__cwapp_return:\n"
+    "    l r0, 9200h\n"
+    "    l r1, 9201h\n"
+    "    mov er4, #0\n"
+    "    cmp er0, er4\n"
+    "    bne __cwapp_return_go\n"
+    "    b __cwapp_reset\n"
+    "__cwapp_return_go:\n"
+    "    mov er8, er0\n"
+    "    mov r2, #002h\n"
+    "    mov r3, #092h\n"
+    "    mov r4, #0\n"
+    "    mov r5, #0F0h\n"
+    "__cwapp_return_loop:\n"
+    "    cmp er0, er4\n"
+    "    beq __cwapp_return_pop\n"
+    "    l r6, [er2]\n"
+    "    st r6, [er0]\n"
+    "    add er0, #1\n"
+    "    add er2, #1\n"
+    "    b __cwapp_return_loop\n"
+    "__cwapp_return_pop:\n"
+    "    mov sp, er8\n"
+    "    pop er14\n"
+    "    pop er12\n"
+    "    pop er10\n"
+    "    pop er8\n"
+    "    pop er6\n"
+    "    pop er4\n"
+    "    pop er2\n"
+    "    pop er0\n"
+    "    pop psw\n"
+    "    bl __restore_preserved\n"
+    "    pop pc\n";
+
+static bool is_cwapp_target(const Target& t){
+    return t.name == "cwapp" || t.name == "cwapp_cwii" || t.name == "cwapp_880plus";
+}
 
 // Routines that cannot live in the one shared copy: each app has its own
 // __exit / __restore_preserved / heap watermark / preserve state, and the key
@@ -346,7 +412,8 @@ std::string runtime_for(const Target& target, bool extra_app, bool preserve_runt
     out.push_back(fmt("_ROWS EQU %d", target.rows));  // pixel() ignores y >= _ROWS
     // Drawing targets the shadow buffer (SB2); render() copies it to the LCD (SB1).
     out.push_back(fmt("_SB1 EQU %s", "0F800H"));
-    out.push_back(fmt("_SB2 EQU %s", (target.name == "cwii" || target.name == "cwapp_cwii")
+    out.push_back(fmt("_SB2 EQU %s", (target.name == "cwii" || target.name == "cwapp_cwii" ||
+                                      target.name == "cwapp_880plus")
                                          ? "0CA54H" : "0DDD3H"));
     bool in_perapp = false;
     for (const std::string& raw : split(text, '\n')) {
@@ -366,11 +433,30 @@ std::string runtime_for(const Target& target, bool extra_app, bool preserve_runt
         }
         out.push_back(line);
     }
+    if (target.name == "cwapp_880plus") {
+        // The stock cwapp runtime checks MENU at scan (ki=3, ko=0) = 24.  On
+        // FY-523A the key the firmware itself treats as HOME/MENU is ki=7,
+        // ko=1 (config.json kiko 23, casioctl `key list` code 0x17), which is
+        // scan 57.  Re-target the three inlined MENU checks only; leave the
+        // generic __key_down_raw scan loop and the OFF (Shift+AC) path alone.
+        for (size_t i = 0; i + 2 < out.size(); ++i) {
+            if (out[i].find("MOV R2, #10H") != std::string::npos &&
+                out[i].find(";@cwapp") != std::string::npos &&
+                out[i + 1].find("ST R2, 0F046H") != std::string::npos &&
+                out[i + 2].find("MOV R3, #80H") != std::string::npos) {
+                out[i] = replace_all(out[i], "#10H", "#01H");
+                out[i + 2] = replace_all(out[i + 2], "#80H", "#40H");
+            }
+        }
+    }
     // Shared mode emits only the pure helpers; the return path is per-app.
     if (part != RuntimePart::Shared && is_cwapp_target(target)) {
-        const std::string block = target.name == "cwapp_cwii"
-                                      ? kCwappReturnCwii
-                                      : (extra_app ? kCwappReturnExtra : kCwappReturnLegacy);
+        const std::string block = target.name == "cwapp_880plus"
+                                      ? kCwappReturn880Plus
+                                      : (target.name == "cwapp_cwii"
+                                             ? kCwappReturnCwii
+                                             : (extra_app ? kCwappReturnExtra
+                                                          : kCwappReturnLegacy));
         for (const std::string& line : split(block, '\n')) out.push_back(line);
     }
     return join(out, "\n");
@@ -421,9 +507,10 @@ static void validate_preserve_ranges(const std::vector<PreserveRange>& ranges,
     unsigned long total = 0;
     for (size_t i = 0; i < ranges.size(); i++) {
         const PreserveRange& r = ranges[i];
-        const unsigned long ram_lo = tg.name == "cwapp_cwii" ? 0x9000ul : 0xD000ul;
-        const unsigned long save_lo = tg.name == "cwapp_cwii" ? 0x9200ul : 0xE5D3ul;
-        const unsigned long save_hi = tg.name == "cwapp_cwii" ? 0x97FFul : 0xE7FFul;
+        const bool cwii_family = tg.name == "cwapp_cwii" || tg.name == "cwapp_880plus";
+        const unsigned long ram_lo = cwii_family ? 0x9000ul : 0xD000ul;
+        const unsigned long save_lo = cwii_family ? 0x9200ul : 0xE5D3ul;
+        const unsigned long save_hi = cwii_family ? 0x97FFul : 0xE7FFul;
         if (r.addr < ram_lo || r.addr > 0xFFFFul || r.len == 0 ||
             r.addr + r.len - 1 > 0xFFFFul)
             throw CompileError(fmt("#preserve range %lu+%lu is outside cwapp RAM "
@@ -436,6 +523,22 @@ static void validate_preserve_ranges(const std::vector<PreserveRange>& ranges,
                                    "save area 0x%04lX..0x%04lX", r.addr, end, save_lo, save_hi),
                                r.line, 0, "choose an address outside the saved stack",
                                "build.preserve-save-area");
+        // fx-92B: a snapshot may not read live firmware RAM.  The cwapp_cwii
+        // exclusion map (firmware vars, register windows, both screen buffers,
+        // injection space) is authoritative; the 580 target is unchanged.
+        if (tg.name == "cwapp_cwii" && ram92b::overlaps((uint32_t)r.addr, (size_t)r.len))
+            throw CompileError(
+                fmt("#preserve range %04lX..%04lX touches %s (fx-92B forbidden RAM)",
+                    r.addr, end, ram92b::hit_name((uint32_t)r.addr, (size_t)r.len)),
+                r.line, 0, "choose an address outside the cwapp_cwii exclusion map",
+                "build.preserve-forbidden-ram");
+        if (tg.name == "cwapp_880plus" &&
+            ram880plus::overlaps((uint32_t)r.addr, (size_t)r.len))
+            throw CompileError(
+                fmt("#preserve range %04lX..%04lX touches %s (fx-880BTG PLUS forbidden RAM)",
+                    r.addr, end, ram880plus::hit_name((uint32_t)r.addr, (size_t)r.len)),
+                r.line, 0, "choose an address outside the cwapp_880plus exclusion map",
+                "build.preserve-forbidden-ram");
         for (size_t j = 0; j < i; j++) {
             const PreserveRange& p = ranges[j];
             const unsigned long p_end = p.addr + p.len - 1;
@@ -476,6 +579,26 @@ static BuildResult finish(const std::string& body, const std::map<std::string, i
         }
     } else {
         hi = is_cwapp_target(tg) ? 0xEDE0 : 0xEF00;
+    }
+    if (tg.name == "cwapp_cwii") {
+        // The runtime heap is one contiguous free block from __HEAP_LO to
+        // __HEAP_HI.  The window's end (0xC9FF) is past the user's C620-C62F
+        // and C860-CA53 exclusions, so clamp it to the first forbidden span
+        // above the watermark; otherwise the heap could overwrite live
+        // firmware RAM at runtime even though the allocator skipped it.
+        if (ram92b::overlaps((uint32_t)lo, 1))
+            throw CompileError(fmt("the cwapp_cwii heap floor %04X is in forbidden RAM (%s)",
+                                   lo, ram92b::hit_name((uint32_t)lo, 1)),
+                               0, 0, "reduce global/array usage", "memory.forbidden-ram");
+        hi = (int)ram92b::heap_ceiling((uint32_t)lo, (uint32_t)hi);
+    } else if (tg.name == "cwapp_880plus") {
+        // Same single-block heap rule, with the independently derived FY-523A
+        // exclusion map (SB2 at CA54..E253, firmware stack above E253).
+        if (ram880plus::overlaps((uint32_t)lo, 1))
+            throw CompileError(fmt("the cwapp_880plus heap floor %04X is in forbidden RAM (%s)",
+                                   lo, ram880plus::hit_name((uint32_t)lo, 1)),
+                               0, 0, "reduce global/array usage", "memory.forbidden-ram");
+        hi = (int)ram880plus::heap_ceiling((uint32_t)lo, (uint32_t)hi);
     }
     if (hi < 0 || lo >= hi)
         throw CompileError("no RAM left for the heap", 0, 0,

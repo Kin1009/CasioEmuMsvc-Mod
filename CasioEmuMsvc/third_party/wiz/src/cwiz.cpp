@@ -15,7 +15,9 @@
 #include "font_cw.hpp"
 #include "font_cw_vn.hpp"
 #include "vn_f4.hpp"
-static bool is_cwapp_target(const std::string& n){ return n=="cwapp" || n=="cwapp_cwii"; }
+static bool is_cwapp_target(const std::string& n){
+    return n=="cwapp" || n=="cwapp_cwii" || n=="cwapp_880plus";
+}
 #include "prelude_shapes.hpp"
 #include "prelude_input.hpp"
 #include "prelude_heap_rtc.hpp"

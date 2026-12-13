@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -15,8 +16,11 @@
 #include "common.hpp"
 #include "cpre.hpp"
 #include "cwmode.hpp"
+#include "cwmode_880plus.hpp"
 #include "font6x8.hpp"
 #include "patch.hpp"
+#include "ram_policy.hpp"
+#include "ram_policy_880plus.hpp"
 
 namespace wiz {
 namespace {
@@ -310,6 +314,51 @@ static bool erased_range(const std::vector<uint8_t>& rom, uint32_t at, uint32_t 
     return true;
 }
 
+// fx-92B only: check the compiled app's RAM footprint against the user's
+// exclusion policy before any block is staged.  Globals/locals/preserve are
+// placed by the allocator, which already skips reserved_ram; the runtime heap
+// is one contiguous block, so the EQU window and the preserve state block are
+// the definitive things to validate here.  No address is hardcoded: they all
+// come from build.cpp's emitted listing and ram_policy.hpp.
+static bool cwii_ram_policy_ok(const BuildResult& built, std::string& why) {
+    namespace p = wiz::ram92b;
+    std::string inj;
+    if (!p::injection_window_ok(&inj)) {
+        why = inj;
+        return false;
+    }
+    auto equ = [&](const std::string& name, uint32_t& value) -> bool {
+        const std::string key = name + " EQU ";
+        const size_t at = built.full_asm.find(key);
+        if (at == std::string::npos) return false;
+        const char* text = built.full_asm.c_str() + at + key.size();
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(text, &end, 16);
+        if (end == text || v > 0xFFFFul) return false;
+        value = (uint32_t)v;
+        return true;
+    };
+    uint32_t heap_lo = 0, heap_hi = 0;
+    if (equ("__HEAP_LO", heap_lo) && equ("__HEAP_HI", heap_hi) && heap_lo <= heap_hi) {
+        const size_t bytes = (size_t)heap_hi - heap_lo + 1;
+        if (p::overlaps(heap_lo, bytes)) {
+            why = fmt("app heap window %04X-%04X overlaps %s", heap_lo, heap_hi,
+                      p::hit_name(heap_lo, bytes));
+            return false;
+        }
+    }
+    auto state = built.syms.find("__cwapp_preserve_state");
+    if (state != built.syms.end()) {
+        const uint32_t a = (uint32_t)state->second;
+        const size_t bytes = (size_t)kCwappPreserveStateBytes;
+        if (p::overlaps(a, bytes)) {
+            why = fmt("app preserve state at %04X overlaps %s", a, p::hit_name(a, bytes));
+            return false;
+        }
+    }
+    return true;
+}
+
 CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
                                      const std::vector<uint8_t>& base_rom, bool force) {
     CwappLinkResult out;
@@ -354,6 +403,13 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
                 out.error_file = e.path;
                 return out;
             }
+            std::string ram_error;
+            if (!cwii_ram_policy_ok(built, ram_error)) {
+                out.error = ram_error;
+                out.error_file = e.path;
+                out.error_line = e.line;
+                return out;
+            }
             auto sym = built.syms.find("_APP");
             if (sym == built.syms.end()) {
                 out.error = "the compiled app has no _APP entry symbol";
@@ -367,6 +423,8 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
                                           (uint32_t)ret->second));
             p.app.text = built.cwapp_text;
             if (p.app.text.empty()) p.app.text = basename_of(e.path);
+            if (!built.cwapp_icon.empty())
+                p.app.icon = resolve_relative(e.path, built.cwapp_icon);
             if (built.rom.size() <= code_base) {
                 out.error = "the compiled app has no code at its ORG";
                 out.error_file = e.path;
@@ -410,9 +468,17 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
     for (size_t i = 0; i < prepared.size(); i++)
         prepared[i].app.mode_code = (uint8_t)(0xE1 + i);
     std::vector<cwmode::ModeSpec> modes;
-    const cwmode::Image icon = cwmode::prepare_mode_icon(blank_image(64, 16),
-                                                         cwmode::Model::Cw880);
     for (const Prepared92& p : prepared) {
+        cwmode::Image icon = blank_image(64, 16);
+        if (!p.app.icon.empty()) {
+            std::string image_error;
+            if (!cwmode::load_image(p.app.icon, icon, image_error)) {
+                out.error = "cannot load 92B mode icon: " + image_error;
+                out.error_file = p.app.icon;
+                return out;
+            }
+        }
+        icon = cwmode::prepare_mode_icon(icon, cwmode::Model::Cw880);
         cwmode::ModeSpec m;
         m.code = p.app.mode_code;
         m.icon = icon;
@@ -444,16 +510,211 @@ CwappLinkResult build_cwapplink_cwii(const std::string& manifest_path,
     return out;
 }
 
-CwappLinkResult build_cwapplink(const std::string& manifest_path,
+// fx-880BTG PLUS only: same RAM-footprint validation as the 92B path, but with
+// the independently derived FY-523A exclusion map (ram_policy_880plus.hpp).
+static bool plus_ram_policy_ok(const BuildResult& built, std::string& why) {
+    namespace p = wiz::ram880plus;
+    auto equ = [&](const std::string& name, uint32_t& value) -> bool {
+        const std::string key = name + " EQU ";
+        const size_t at = built.full_asm.find(key);
+        if (at == std::string::npos) return false;
+        const char* text = built.full_asm.c_str() + at + key.size();
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(text, &end, 16);
+        if (end == text || v > 0xFFFFul) return false;
+        value = (uint32_t)v;
+        return true;
+    };
+    uint32_t heap_lo = 0, heap_hi = 0;
+    if (equ("__HEAP_LO", heap_lo) && equ("__HEAP_HI", heap_hi) && heap_lo <= heap_hi) {
+        const size_t bytes = (size_t)heap_hi - heap_lo + 1;
+        if (p::overlaps(heap_lo, bytes)) {
+            why = fmt("app heap window %04X-%04X overlaps %s", heap_lo, heap_hi,
+                      p::hit_name(heap_lo, bytes));
+            return false;
+        }
+    }
+    auto state = built.syms.find("__cwapp_preserve_state");
+    if (state != built.syms.end()) {
+        const uint32_t a = (uint32_t)state->second;
+        const size_t bytes = (size_t)kCwappPreserveStateBytes;
+        if (p::overlaps(a, bytes)) {
+            why = fmt("app preserve state at %04X overlaps %s", a, p::hit_name(a, bytes));
+            return false;
+        }
+    }
+    return true;
+}
+
+CwappLinkResult build_cwapplink_880plus(const std::string& manifest_path,
+                                        const std::vector<uint8_t>& base_rom, bool force) {
+    CwappLinkResult out;
+    out.error_file = manifest_path;
+    std::vector<CwappLinkEntry> entries;
+    std::string parse_error;
+    int parse_line = 0;
+    if (!parse_cwapplink_manifest(manifest_path, entries, parse_error, parse_line)) {
+        out.error = parse_error;
+        out.error_line = parse_line;
+        return out;
+    }
+    if (base_rom.size() < 0x60000) {
+        out.error = fmt("the base ROM is %zu bytes; an fx-880BTG PLUS cwapp needs at "
+                        "least 393216 bytes (pass --rom)", base_rom.size());
+        return out;
+    }
+    const cwmode880plus::Analysis a = cwmode880plus::analyze(base_rom);
+    if (!a.ok) {
+        out.error = "not FY-523A firmware: " + a.error;
+        return out;
+    }
+    out.summary.push_back(fmt("  FY-523A signatures: count %05X (%u modes), mode table %05X, "
+                              "string table %05X", a.mode_num_addr, a.canon.mode_count,
+                              a.sys_mode_table, a.sys_str_table));
+    out.summary.push_back(fmt("  hooks: main %05X (comp %05X), menu %05X, mode %05X/%05X; "
+                              "code end %05X", a.main_hook, a.comp_func, a.menu_hook,
+                              a.mode_hook_1, a.mode_hook_2, a.code_end));
+
+    uint32_t code_base = a.code_end;
+    if (code_base & 1) code_base++;
+    struct PreparedPlus {
+        CwappLinkApp app;
+        std::vector<uint8_t> block;
+        cwmode::Image label;
+    };
+    std::vector<PreparedPlus> prepared;
+    uint32_t cursor = code_base;
+    for (const CwappLinkEntry& e : entries) {
+        PreparedPlus p;
+        p.app.path = e.path;
+        p.app.line = e.line;
+        try {
+            BuildResult built = build_path(e.path, "cwapp_880plus", "", code_base, nullptr).r;
+            if (!built.cwapp) {
+                out.error = "not a #cwapp source: add '#for 880' and '#cwapp'";
+                out.error_file = e.path;
+                return out;
+            }
+            std::string ram_error;
+            if (!plus_ram_policy_ok(built, ram_error)) {
+                out.error = ram_error;
+                out.error_file = e.path;
+                out.error_line = e.line;
+                return out;
+            }
+            auto sym = built.syms.find("_APP");
+            if (sym == built.syms.end()) {
+                out.error = "the compiled app has no _APP entry symbol";
+                out.error_file = e.path;
+                return out;
+            }
+            p.app.entry = (uint32_t)sym->second;
+            auto ret = built.syms.find("__cwapp_return");
+            if (ret != built.syms.end())
+                out.summary.push_back(fmt("  __cwapp_return  %05X (breakpoint for exit proof)",
+                                          (uint32_t)ret->second));
+            p.app.text = built.cwapp_text;
+            if (p.app.text.empty()) p.app.text = basename_of(e.path);
+            if (!built.cwapp_icon.empty())
+                p.app.icon = resolve_relative(e.path, built.cwapp_icon);
+            if (built.rom.size() <= code_base) {
+                out.error = "the compiled app has no code at its ORG";
+                out.error_file = e.path;
+                return out;
+            }
+            p.block.assign(built.rom.begin() + code_base, built.rom.end());
+            p.app.size = (uint32_t)p.block.size();
+            p.app.base = code_base;
+            p.label = render_880_label(p.app.text);
+        } catch (const std::exception& ex) {
+            out.error = ex.what();
+            out.error_file = e.path;
+            out.error_line = e.line;
+            return out;
+        }
+        if (cursor + p.app.size >= a.canon.window) {
+            out.error = fmt("the project does not fit: %s needs %u bytes from %05X",
+                            basename_of(e.path).c_str(), p.app.size, cursor);
+            out.error_file = e.path;
+            return out;
+        }
+        cursor += p.app.size;
+        if (cursor & 1) cursor++;
+        prepared.push_back(std::move(p));
+    }
+
+    // Verify erased flash before staging AND before patching: the patcher
+    // re-derives code_end from the first 16-byte 0xFF run, so the app blocks
+    // must not be copied into the ROM handed to it.
+    for (const PreparedPlus& p : prepared) {
+        if (!force && !erased_range(base_rom, p.app.base, p.app.size)) {
+            out.error = fmt("%05X is not free flash (not 0xFF); use --force", p.app.base);
+            out.error_file = p.app.path;
+            return out;
+        }
+    }
+
+    // FY-523A dispatches mode ids 0x02..0x11 through a jump table; ids outside
+    // that range branch to the signature-discovered main hook.  0xE1 is unused
+    // and is the id used by the verified 92B hybrid.
+    for (size_t i = 0; i < prepared.size(); i++)
+        prepared[i].app.mode_code = (uint8_t)(0xE1 + i);
+    std::vector<cwmode::ModeSpec> modes;
+    for (const PreparedPlus& p : prepared) {
+        cwmode::Image icon = blank_image(64, 16);
+        if (!p.app.icon.empty()) {
+            std::string image_error;
+            if (!cwmode::load_image(p.app.icon, icon, image_error)) {
+                out.error = "cannot load FY-523A mode icon: " + image_error;
+                out.error_file = p.app.icon;
+                return out;
+            }
+        }
+        icon = cwmode::prepare_mode_icon(icon, cwmode::Model::Cw880);
+        cwmode::ModeSpec m;
+        m.code = p.app.mode_code;
+        m.icon = icon;
+        m.text_images = {p.label, p.label};
+        m.entry = p.app.entry;
+        modes.push_back(std::move(m));
+    }
+    cwmode::Options opt;
+    opt.model = cwmode::Model::Cw880;
+    opt.at = cursor;
+    opt.force = force;
+    cwmode::PatchResult pr = cwmode880plus::patch(base_rom, a, modes, opt);
+    if (!pr.ok) {
+        out.error = "cwmode patch failed: " + pr.error;
+        return out;
+    }
+    for (const auto& span : pr.changed) out.changed.push_back(span);
+    for (const auto& line : pr.log) out.summary.push_back("  " + line);
+    std::vector<uint8_t> rom = std::move(pr.rom);
+    for (const PreparedPlus& p : prepared) {
+        std::memcpy(rom.data() + p.app.base, p.block.data(), p.block.size());
+        out.changed.push_back({p.app.base, p.app.base + p.app.size});
+        out.summary.push_back(fmt("  slot 1  %-8s entry %05X %5u bytes  %s", p.app.text.c_str(),
+                                  p.app.entry, p.app.size, basename_of(p.app.path).c_str()));
+        out.apps.push_back(p.app);
+    }
+    out.rom = std::move(rom);
+    out.ok = true;
+    return out;
+}
+
+    CwappLinkResult build_cwapplink(const std::string& manifest_path,
                                 const std::vector<uint8_t>& base_rom, bool force) {
     CwappLinkResult out;
     out.error_file = manifest_path;
 
-    // A CWII-sized base ROM with matching fx-880BTG/92B signatures takes the
-    // dedicated 92B cwapp path.  The 580 path below is untouched byte-for-byte.
+// A CWII-sized base ROM with matching fx-880BTG/92B signatures takes the
+    // dedicated 92B cwapp path; a ROM with FY-523A signatures takes the
+    // fx-880BTG PLUS path.  The 580 path below is untouched byte-for-byte.
     if (base_rom.size() >= 0x60000) {
         const cwmode::Analysis probe = cwmode::analyze(base_rom, cwmode::Model::Cw880);
         if (probe.ok) return build_cwapplink_cwii(manifest_path, base_rom, force);
+        const cwmode880plus::Analysis plus = cwmode880plus::analyze(base_rom);
+        if (plus.ok) return build_cwapplink_880plus(manifest_path, base_rom, force);
     }
 
     std::vector<CwappLinkEntry> entries;

@@ -61,6 +61,13 @@ extern const Target TARGET_CWAPP;
 // (CWII / ML620909 / nX-U8/100). rom_seg = 5 enables exit()/preserve() and
 // selects DSRI #5 for ROM tables; the RAM map is documented in targets.cpp.
 extern const Target TARGET_CWAPP_CWII;
+// cwapp_880plus: the genuine #cwapp firmware-app target for the fx-880BTG PLUS
+// (FY-523A, hardware_id 5).  ML620909 with the nX-U16/100 core selected by
+// config.json `u16_mode: true`; 512 KiB ROM.  rom_seg = 5 enables exit() /
+// preserve() and selects DSRI #5 for ROM tables in the installed 0x5xxxx code
+// window.  RAM map and SFRs are derived from FY-523A evidence (not copied
+// blindly from the 92B) in ram_policy_880plus.hpp.
+extern const Target TARGET_CWAPP_880PLUS;
 // cwreloc1: origin-0 image relocated into bank 1 (CY-23D cwapps). Derived
 // from cwreloc; only the ROM data segment differs, so `_rpeek` emits DSRI #1.
 extern const Target TARGET_CWRELOC1;
